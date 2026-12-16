@@ -65,8 +65,12 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath "$name.zip" -Force
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          # 自动升级使用：dist/RallyTune.exe + 同名 .sha256（格式 "<hash>  RallyTune.exe"）
+          $exeHash = (Get-FileHash "dist/RallyTune.exe" -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  RallyTune.exe" | Out-File -Encoding ascii "dist/RallyTune.exe.sha256"
           "zip=$name.zip" >> $env:GITHUB_OUTPUT
-          Write-Host "Packaged $name.zip"
+          Write-Host "Packaged $name.zip ($hash)"
+          Write-Host "Updater assets: dist/RallyTune.exe ($exeHash) + dist/RallyTune.exe.sha256"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -75,7 +79,8 @@ jobs:
           path: |
             RallyTune-v*.zip
             RallyTune-v*.zip.sha256
-            target/release/RallyTune.exe
+            dist/RallyTune.exe
+            dist/RallyTune.exe.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -88,5 +93,6 @@ jobs:
           files: |
             RallyTune-v*.zip
             RallyTune-v*.zip.sha256
-            target/release/RallyTune.exe
+            dist/RallyTune.exe
+            dist/RallyTune.exe.sha256
           fail_on_unmatched_files: true

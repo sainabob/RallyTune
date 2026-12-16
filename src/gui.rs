@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 // ======================== Win32 类型 / 常量 ========================
 
@@ -95,6 +96,23 @@ struct TRACKMOUSEEVENT {
     dw_hover_time: u32,
 }
 
+#[repr(C)]
+struct NOTIFYICONDATAW {
+    cb_size: u32,
+    h_wnd: HWND,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: HICON,
+    sz_tip: [u16; 128],
+    sz_info: [u16; 256],
+    u_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: [u8; 16],
+    h_balloon_icon: HICON,
+}
+
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
@@ -106,6 +124,45 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_DONE: u32 = 0x8001;
+const WM_APP_TRAY: u32 = 0x8002;
+const WM_APP_UPDATE: u32 = 0x8003;
+const WM_APP_SHOW: u32 = 0x8004;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
+
+// 托盘图标
+const NIM_ADD: u32 = 0;
+const NIM_MODIFY: u32 = 1;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 0x01;
+const NIF_ICON: u32 = 0x02;
+const NIF_TIP: u32 = 0x04;
+const NIF_INFO: u32 = 0x10;
+const NIIF_INFO: u32 = 0x01;
+const NIIF_WARNING: u32 = 0x02;
+// 托盘菜单
+const MF_STRING: u32 = 0x0000;
+const MF_CHECKED: u32 = 0x0008;
+const MF_SEPARATOR: u32 = 0x0800;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_NONOTIFY: u32 = 0x0080;
+const TPM_RETURNCMD: u32 = 0x0100;
+const CMD_OPEN: u32 = 1;
+const CMD_APPLY: u32 = 2;
+const CMD_UPDATE: u32 = 3;
+const CMD_AUTOSTART: u32 = 4;
+const CMD_QUIT: u32 = 5;
+// 窗口显示
+const SW_HIDE: i32 = 0;
+const SW_RESTORE: i32 = 9;
+// 开机自启注册表
+const HKCU_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_VALUE: &str = "RallyTune";
+const HKCU_KEY: usize = 0x8000_0001;
+const KEY_SET_VALUE: u32 = 0x0002;
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const REG_SZ_TYPE: u32 = 1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
 
 const WS_OVERLAPPED: u32 = 0;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -136,6 +193,9 @@ const DT_NOPREFIX: u32 = 0x0800;
 const DT_END_ELLIPSIS: u32 = 0x8000;
 
 const TIMER_MANUAL: usize = 1;
+const TIMER_MONITOR: usize = 2;
+const TIMER_BOOT: usize = 3;
+const TIMER_AUTO_UPDATE: usize = 4;
 const VK_ESCAPE: usize = 0x1B;
 
 #[link(name = "kernel32")]
@@ -144,6 +204,9 @@ extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    fn CreateMutexW(lp_mutex_attributes: *mut c_void, b_initial_owner: i32, lp_name: *const u16) -> *mut c_void;
+    fn CloseHandle(h_object: isize) -> i32;
+    fn GetLastError() -> u32;
     fn CreateFileW(
         lp_file_name: *const u16,
         dw_desired_access: u32,
@@ -242,6 +305,21 @@ extern "system" {
     fn GetWindowLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
     fn SetFocus(h_wnd: HWND) -> HWND;
     fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
+    fn SetForegroundWindow(h_wnd: HWND) -> i32;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(h_menu: HMENU, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn TrackPopupMenu(
+        h_menu: HMENU,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        n_reserved: i32,
+        h_wnd: HWND,
+        prc_rect: *const RECT,
+    ) -> i32;
+    fn DestroyMenu(h_menu: HMENU) -> i32;
+    fn GetCursorPos(lp_point: *mut POINT) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -342,6 +420,48 @@ extern "system" {
         lp_directory: *const u16,
         n_show_cmd: i32,
     ) -> isize;
+    fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NOTIFYICONDATAW) -> i32;
+}
+
+#[link(name = "advapi32")]
+#[allow(non_snake_case)]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: usize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut usize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        h_key: usize,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        h_key: usize,
+        lp_value_name: *const u16,
+        reserved: u32,
+        dw_type: u32,
+        lp_data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegDeleteValueW(h_key: usize, lp_value_name: *const u16) -> i32;
+    fn RegCloseKey(h_key: usize) -> i32;
+}
+
+// ======================== 运行参数 ========================
+
+/// 图形界面启动参数
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunOptions {
+    /// 启动后直接隐藏到系统托盘（`--tray`）
+    pub start_hidden: bool,
+    /// 由自动更新拉起的重启（`--updated`）
+    pub updated: bool,
 }
 
 // ======================== 配色 ========================
@@ -366,13 +486,18 @@ const C_RED: u32 = rgb(248, 113, 113);
 // ======================== 布局 ========================
 
 const LOGICAL_W: f32 = 920.0;
-const LOGICAL_H: f32 = 846.0;
+const LOGICAL_H: f32 = 896.0;
 const MAX_BACKUP_ROWS: usize = 6;
 const PAD_X: f32 = 32.0;
 const CARD_RAD: f32 = 16.0;
 const ROW_H: f32 = 46.0;
 const ROW_STEP: f32 = 50.0;
 const LIST_TOP: f32 = 258.0;
+const MONITOR_H: f32 = 46.0;
+/// 自动更新检查间隔（毫秒）
+const AUTO_UPDATE_TIMER_MS: u32 = 6 * 3600 * 1000;
+/// 监视采样间隔（毫秒）
+const MONITOR_INTERVAL_MS: u32 = 2000;
 
 #[derive(Clone, Copy, Default, Debug)]
 struct R {
@@ -423,6 +548,10 @@ struct Layout {
     rollback_btn: R,
     backups_btn: R,
     logs_btn: R,
+    update_btn: R,
+    monitor: R,
+    advice_btn: R,
+    support_btn: R,
     status_line: R,
 }
 
@@ -440,8 +569,10 @@ fn compute_layout(scale: f32, item_count: usize) -> Layout {
             i(ROW_H),
         ));
     }
-    let foot_y = LIST_TOP + list_h + 22.0;
+    let monitor_y = LIST_TOP + list_h + 12.0;
+    let foot_y = monitor_y + MONITOR_H + 16.0;
     let sx = PAD_X + 232.0 + 10.0;
+    let right = PAD_X + content_w;
     Layout {
         header: R::new(0, 0, i(LOGICAL_W), i(92.0)),
         logo: R::new(i(PAD_X), i(28.0), i(46.0), i(46.0)),
@@ -455,6 +586,10 @@ fn compute_layout(scale: f32, item_count: usize) -> Layout {
         rollback_btn: R::new(i(sx), i(foot_y + 1.0), i(118.0), i(44.0)),
         backups_btn: R::new(i(sx + 128.0), i(foot_y + 1.0), i(140.0), i(44.0)),
         logs_btn: R::new(i(sx + 128.0 + 150.0), i(foot_y + 1.0), i(112.0), i(44.0)),
+        update_btn: R::new(i(right - 118.0), i(foot_y + 1.0), i(118.0), i(44.0)),
+        monitor: R::new(i(PAD_X), i(monitor_y), i(content_w), i(MONITOR_H)),
+        advice_btn: R::new(i(right - 16.0 - 112.0), i(monitor_y + 7.0), i(112.0), i(32.0)),
+        support_btn: R::new(i(right - 16.0 - 112.0 - 6.0 - 88.0), i(monitor_y + 7.0), i(88.0), i(32.0)),
         status_line: R::new(i(PAD_X), i(foot_y + 60.0), i(content_w), i(24.0)),
     }
 }
@@ -565,6 +700,9 @@ enum Hit {
     Rollback,
     OpenBackups,
     OpenLogs,
+    Advice,
+    Support,
+    CheckUpdate,
     ModalBtn(usize),
     ModalItem(usize),
 }
@@ -584,6 +722,39 @@ enum Modal {
     BackupPicker { backups: Vec<BackupEntry> },
     ConfirmRollback { backup: BackupEntry },
     Info { title: String, body: String },
+    /// 运行监视与优化建议
+    Advice { hints: Vec<monitor::Advice>, can_apply: bool },
+    /// 发现新版本，询问是否下载安装
+    ConfirmUpdate { info: updater::ReleaseInfo },
+    /// 下载 / 安装进度（不可取消）
+    Updating { title: String, message: String, progress: Option<f32> },
+}
+
+#[derive(Clone)]
+enum UpdateUi {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(updater::ReleaseInfo),
+    Downloading {
+        info: updater::ReleaseInfo,
+        pct: Option<u8>,
+    },
+    Failed,
+}
+
+enum UpdateEvent {
+    Checked {
+        outcome: Result<updater::CheckOutcome, String>,
+        manual: bool,
+    },
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    DownloadFailed(String),
+    InstallFailed(String),
+    InstallReady,
 }
 
 enum WorkerJob {
@@ -628,6 +799,241 @@ struct App {
     status_kind: StatusKind,
     last_log: Option<PathBuf>,
     result: Arc<Mutex<Option<WorkerResult>>>,
+    // ---- 后台监视 / 托盘 / 自动更新 ----
+    sampler: monitor::Sampler,
+    metrics: monitor::Metrics,
+    advice: Vec<monitor::Advice>,
+    hidden: bool,
+    exiting: bool,
+    tray_added: bool,
+    tray_icon: HICON,
+    last_tray_tip: String,
+    last_alert_sig: String,
+    last_alert_at: Option<Instant>,
+    update: UpdateUi,
+    update_events: Arc<Mutex<Vec<UpdateEvent>>>,
+    autostart: bool,
+}
+
+
+// ======================== 托盘 / 开机自启 / 更新 辅助函数 ========================
+
+fn copy_wide(dst: &mut [u16], s: &str) {
+    let mut n = 0usize;
+    for (i, u) in s.encode_utf16().enumerate() {
+        if i + 1 >= dst.len() {
+            break;
+        }
+        dst[i] = u;
+        n = i + 1;
+    }
+    dst[n] = 0;
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn tray_data(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cb_size = size_of::<NOTIFYICONDATAW>() as u32;
+    d.h_wnd = hwnd;
+    d.u_id = 1;
+    d.h_icon = hicon;
+    d
+}
+
+fn tray_add_icon(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
+    let mut d = tray_data(hwnd, hicon);
+    d.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    d.u_callback_message = WM_APP_TRAY;
+    copy_wide(&mut d.sz_tip, &truncate_chars(tip, 120));
+    unsafe { Shell_NotifyIconW(NIM_ADD, &d) != 0 }
+}
+
+fn tray_modify_tip(hwnd: HWND, hicon: HICON, tip: &str) {
+    let mut d = tray_data(hwnd, hicon);
+    d.u_flags = NIF_TIP;
+    copy_wide(&mut d.sz_tip, &truncate_chars(tip, 120));
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+fn tray_remove_icon(hwnd: HWND) {
+    let d = tray_data(hwnd, ptr::null_mut());
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &d);
+    }
+}
+
+fn tray_show_balloon(hwnd: HWND, title: &str, body: &str, warning: bool) {
+    let mut d = tray_data(hwnd, ptr::null_mut());
+    d.u_flags = NIF_INFO;
+    copy_wide(&mut d.sz_info_title, &truncate_chars(title, 60));
+    copy_wide(&mut d.sz_info, &truncate_chars(body, 240));
+    d.dw_info_flags = if warning { NIIF_WARNING } else { NIIF_INFO };
+    d.u_version = 10000; // 传统托盘模式下该字段表示气泡停留毫秒数
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+fn autostart_query() -> bool {
+    unsafe {
+        let sub = to_wide(HKCU_RUN_KEY);
+        let mut key: usize = 0;
+        if RegOpenKeyExW(HKCU_KEY, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let val = to_wide(AUTOSTART_VALUE);
+        let mut size: u32 = 0;
+        let ok = RegQueryValueExW(
+            key,
+            val.as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut size,
+        );
+        RegCloseKey(key);
+        ok == 0 && size > 0
+    }
+}
+
+fn autostart_set(enable: bool) -> Result<(), String> {
+    unsafe {
+        let sub = to_wide(HKCU_RUN_KEY);
+        let mut key: usize = 0;
+        let rc = RegOpenKeyExW(HKCU_KEY, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if rc != 0 {
+            return Err(format!("无法打开开机启动注册表项（错误 {}）", rc));
+        }
+        let val = to_wide(AUTOSTART_VALUE);
+        let res = if enable {
+            let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{}", e))?;
+            let cmd = format!("\"{}\" --tray", exe.display());
+            let data = to_wide(&cmd);
+            RegSetValueExW(
+                key,
+                val.as_ptr(),
+                0,
+                REG_SZ_TYPE,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            )
+        } else {
+            let rc = RegDeleteValueW(key, val.as_ptr());
+            // ERROR_FILE_NOT_FOUND = 2：本来就没有，视为成功
+            if rc == 2 {
+                0
+            } else {
+                rc
+            }
+        };
+        RegCloseKey(key);
+        if res != 0 {
+            Err(format!("写入开机启动项失败（错误 {}）", res))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 按显示宽度折行（ASCII 记 1，其余字符记 2）
+fn wrap_units(text: &str, max_units: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            continue;
+        }
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if cur_w + w > max_units && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+            if ch == ' ' {
+                continue;
+            }
+        }
+        cur.push(ch);
+        cur_w += w;
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// 把建议列表折成带圆点的弹窗行：(文本, 级别)
+fn advice_lines(hints: &[monitor::Advice]) -> Vec<(String, monitor::Level)> {
+    let mut out = Vec::new();
+    for h in hints {
+        for (i, line) in wrap_units(&h.text, 86).into_iter().enumerate() {
+            let prefix = if i == 0 { "● " } else { "   " };
+            out.push((format!("{}{}", prefix, line), h.level));
+        }
+    }
+    out
+}
+
+/// 更新确认弹窗正文
+fn confirm_update_lines(info: &updater::ReleaseInfo) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "当前版本 v{}  →  新版本 v{}",
+        updater::CURRENT_VERSION,
+        info.version
+    ));
+    lines.push(String::new());
+    let notes = updater::summarize_notes(&info.notes, 4, 60);
+    if notes.is_empty() {
+        lines.push("本次更新包含功能改进与问题修复。".to_string());
+    } else {
+        lines.push("更新说明：".to_string());
+        for n in notes {
+            for l in wrap_units(&format!("· {}", n), 88) {
+                lines.push(l);
+            }
+        }
+    }
+    lines.push(String::new());
+    lines.push("下载完成后会自动校验 SHA-256，并重启到新版本。".to_string());
+    lines
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn update_state_file() -> PathBuf {
+    runtime_base_dir().join("update_last_check.txt")
+}
+
+fn push_update_event(events: &Arc<Mutex<Vec<UpdateEvent>>>, ev: UpdateEvent, hwnd_val: isize) {
+    let is_progress = matches!(ev, UpdateEvent::Progress { .. });
+    if let Ok(mut q) = events.lock() {
+        // 连续进度事件只保留最新一条，避免界面线程积压
+        if is_progress && matches!(q.last(), Some(UpdateEvent::Progress { .. })) {
+            q.pop();
+        }
+        q.push(ev);
+    }
+    unsafe {
+        PostMessageW(hwnd_val as HWND, WM_APP_UPDATE, 0, 0);
+    }
 }
 
 impl App {
@@ -645,6 +1051,16 @@ impl App {
             let h = LoadImageW(hinst, 101 as *const u16, 1 /* IMAGE_ICON */, logo_px, logo_px, 0x8000 /* LR_SHARED */);
             if h.is_null() {
                 LoadIconW(hinst, 101 as *const u16)
+            } else {
+                h
+            }
+        };
+        // 托盘使用 32px 小图标（同样来自资源 ID 101）
+        let tray_icon = unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let h = LoadImageW(hinst, 101 as *const u16, 1, 32, 32, 0x8000);
+            if h.is_null() {
+                logo_icon
             } else {
                 h
             }
@@ -686,6 +1102,19 @@ impl App {
             status_kind: StatusKind::Info,
             last_log: None,
             result: Arc::new(Mutex::new(None)),
+            sampler: monitor::Sampler::new(),
+            metrics: monitor::Metrics::default(),
+            advice: Vec::new(),
+            hidden: false,
+            exiting: false,
+            tray_added: false,
+            tray_icon,
+            last_tray_tip: String::new(),
+            last_alert_sig: String::new(),
+            last_alert_at: None,
+            update: UpdateUi::Idle,
+            update_events: Arc::new(Mutex::new(Vec::new())),
+            autostart: autostart_query(),
         }
     }
 
@@ -718,6 +1147,7 @@ impl App {
             None => resolve_items_from(""),
         };
         self.checked = self.items.iter().map(|it| it.needs_change()).collect();
+        self.refresh_advice();
     }
 
     fn selected_count(&self) -> usize {
@@ -770,6 +1200,15 @@ impl App {
         }
         if layout.logs_btn.contains(x, y) {
             return Hit::OpenLogs;
+        }
+        if layout.advice_btn.contains(x, y) {
+            return Hit::Advice;
+        }
+        if layout.support_btn.contains(x, y) {
+            return Hit::Support;
+        }
+        if layout.update_btn.contains(x, y) {
+            return Hit::CheckUpdate;
         }
         Hit::None
     }
@@ -826,6 +1265,9 @@ impl App {
                     self.set_status("暂无运行日志，完成一次优化或回滚后会生成", StatusKind::Info)
                 }
             },
+            Hit::Advice => self.open_advice_modal(),
+            Hit::Support => self.open_support_modal(),
+            Hit::CheckUpdate => self.on_update_click(),
             Hit::ModalBtn(idx) => self.on_modal_button(idx),
             Hit::ModalItem(idx) => self.on_modal_item(idx),
             Hit::None => {}
@@ -942,6 +1384,27 @@ impl App {
                 self.modal = None;
                 self.invalidate();
             }
+            Modal::Advice { can_apply, .. } => {
+                self.modal = None;
+                if can_apply && idx == 1 {
+                    self.on_primary();
+                } else {
+                    self.invalidate();
+                }
+            }
+            Modal::ConfirmUpdate { info } => {
+                if idx == 1 {
+                    self.modal = None;
+                    self.start_download(info);
+                } else {
+                    self.modal = None;
+                    self.set_status(
+                        "已暂缓更新，可随时点击“升级”按钮再次安装",
+                        StatusKind::Info,
+                    );
+                }
+            }
+            Modal::Updating { .. } => {}
         }
     }
 
@@ -961,6 +1424,10 @@ impl App {
             return;
         }
         if self.modal.is_some() {
+            // 下载/安装更新过程中不允许按 Esc 中断
+            if matches!(self.modal, Some(Modal::Updating { .. })) {
+                return;
+            }
             self.stop_manual_timer();
             self.modal = None;
             self.set_status("已取消操作", StatusKind::Info);
@@ -973,7 +1440,22 @@ impl App {
         }
     }
 
-    fn on_timer(&mut self) {
+    fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_MANUAL => self.on_wait_close_timer(),
+            TIMER_MONITOR => self.on_monitor_tick(),
+            TIMER_BOOT => {
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_BOOT);
+                }
+                self.maybe_auto_check();
+            }
+            TIMER_AUTO_UPDATE => self.maybe_auto_check(),
+            _ => {}
+        }
+    }
+
+    fn on_wait_close_timer(&mut self) {
         let keys = match &self.modal {
             Some(Modal::WaitingClose { keys }) => keys.clone(),
             _ => {
@@ -1062,13 +1544,496 @@ impl App {
         }
     }
 
+    // ==================== 系统托盘 / 后台运行 ====================
+
+    fn init_runtime(&mut self, opts: RunOptions) {
+        self.metrics = self.sampler.sample();
+        self.refresh_advice();
+        self.tray_added = tray_add_icon(self.hwnd, self.tray_icon, &self.tray_tip_text());
+        self.last_tray_tip = self.tray_tip_text();
+        self.autostart = autostart_query();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_MONITOR, MONITOR_INTERVAL_MS, None);
+            SetTimer(self.hwnd, TIMER_BOOT, 6000, None);
+            SetTimer(self.hwnd, TIMER_AUTO_UPDATE, AUTO_UPDATE_TIMER_MS, None);
+        }
+        let _ = opts;
+    }
+
+    fn tray_tip_text(&self) -> String {
+        if self.metrics.running {
+            format!(
+                "RallyTune · 剪映运行中 · CPU {:.0}% · 内存 {:.1}GB",
+                self.metrics.cpu_pct,
+                self.metrics.mem_bytes as f64 / BYTES_PER_GB as f64
+            )
+        } else {
+            "RallyTune · 后台监视剪映运行状态".to_string()
+        }
+    }
+
+    fn balloon(&self, title: &str, body: &str, warning: bool) {
+        if self.tray_added {
+            tray_show_balloon(self.hwnd, title, body, warning);
+        }
+    }
+
+    fn remove_tray(&mut self) {
+        if self.tray_added {
+            tray_remove_icon(self.hwnd);
+            self.tray_added = false;
+        }
+    }
+
+    fn show_window(&mut self) {
+        self.hidden = false;
+        unsafe {
+            ShowWindow(self.hwnd, SW_RESTORE);
+            ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(self.hwnd);
+        }
+        self.invalidate();
+    }
+
+    fn hide_to_tray(&mut self) {
+        self.hidden = true;
+        self.last_alert_sig.clear();
+        self.last_alert_at = None;
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+        self.balloon(
+            "RallyTune 仍在后台运行",
+            "正在监视剪映运行状态，发现卡顿风险时会给出优化建议。双击托盘图标可重新打开窗口。",
+            false,
+        );
+    }
+
+    fn exit_app(&mut self) {
+        self.exiting = true;
+        self.remove_tray();
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn on_destroy(&mut self) {
+        self.remove_tray();
+        unsafe {
+            for id in [TIMER_MANUAL, TIMER_MONITOR, TIMER_BOOT, TIMER_AUTO_UPDATE] {
+                KillTimer(self.hwnd, id);
+            }
+        }
+    }
+
+    fn toggle_autostart(&mut self) {
+        let target = !self.autostart;
+        match autostart_set(target) {
+            Ok(()) => {
+                self.autostart = target;
+                self.set_status(
+                    if target {
+                        "已开启开机自动启动：登录 Windows 后将在托盘后台监视剪映"
+                    } else {
+                        "已关闭开机自动启动"
+                    },
+                    StatusKind::Ok,
+                );
+            }
+            Err(e) => self.set_status(format!("设置开机自启动失败：{}", e), StatusKind::Err),
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        let label_open = to_wide("打开 RallyTune");
+        let label_apply = to_wide("应用推荐优化…");
+        let update_label = match &self.update {
+            UpdateUi::Checking => "正在检查更新…".to_string(),
+            UpdateUi::Downloading { pct, .. } => match pct {
+                Some(p) => format!("正在下载更新 {}%", p),
+                None => "正在下载更新…".to_string(),
+            },
+            UpdateUi::Available(info) => format!("安装新版本 v{}…", info.version),
+            _ => "检查更新".to_string(),
+        };
+        let label_update = to_wide(&update_label);
+        let label_auto = to_wide("开机自动启动（后台监视）");
+        let label_quit = to_wide("退出 RallyTune");
+        let cmd = unsafe {
+            let menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, label_open.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_APPLY as usize, label_apply.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_UPDATE as usize, label_update.as_ptr());
+            let auto_flags = MF_STRING | if self.autostart { MF_CHECKED } else { 0 };
+            AppendMenuW(menu, auto_flags, CMD_AUTOSTART as usize, label_auto.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, label_quit.as_ptr());
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                ptr::null(),
+            );
+            PostMessageW(self.hwnd, 0, 0, 0);
+            DestroyMenu(menu);
+            cmd as u32
+        };
+        match cmd {
+            CMD_OPEN => self.show_window(),
+            CMD_APPLY => {
+                self.show_window();
+                self.on_primary();
+            }
+            CMD_UPDATE => {
+                self.show_window();
+                self.on_update_click();
+            }
+            CMD_AUTOSTART => self.toggle_autostart(),
+            CMD_QUIT => self.exit_app(),
+            _ => {}
+        }
+    }
+
+    // ==================== 运行监视与建议 ====================
+
+    fn refresh_advice(&mut self) {
+        let pending = self.items.iter().filter(|it| it.needs_change()).count();
+        self.advice = monitor::build_advice(&self.metrics, pending, self.disk.as_ref());
+    }
+
+    fn on_monitor_tick(&mut self) {
+        let m = self.sampler.sample();
+        let changed = m.running != self.metrics.running || m.proc_count != self.metrics.proc_count;
+        self.metrics = m;
+        if changed {
+            self.jianying = is_jianying_running();
+        }
+        self.refresh_advice();
+        let tip = self.tray_tip_text();
+        if tip != self.last_tray_tip {
+            if self.tray_added {
+                tray_modify_tip(self.hwnd, self.tray_icon, &tip);
+            }
+            self.last_tray_tip = tip;
+        }
+        self.maybe_alert();
+        self.invalidate();
+    }
+
+    /// 窗口隐藏在托盘时，用气泡提醒新的优化建议（10 分钟内最多一次）
+    fn maybe_alert(&mut self) {
+        if !self.hidden || self.modal.is_some() {
+            return;
+        }
+        let first = match self.advice.iter().find(|a| a.actionable()) {
+            Some(a) => a,
+            None => {
+                self.last_alert_sig.clear();
+                return;
+            }
+        };
+        let sig: String = self
+            .advice
+            .iter()
+            .filter(|a| a.actionable())
+            .map(|a| a.text.chars().take(16).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("|");
+        let now = Instant::now();
+        let due = self
+            .last_alert_at
+            .map(|t| now.duration_since(t) >= Duration::from_secs(600))
+            .unwrap_or(true);
+        if sig != self.last_alert_sig && due {
+            self.balloon(
+                "RallyTune · 优化建议",
+                &first.text,
+                first.level == monitor::Level::Warn,
+            );
+            self.last_alert_sig = sig;
+            self.last_alert_at = Some(now);
+        }
+    }
+
+    fn open_advice_modal(&mut self) {
+        let pending = self.items.iter().filter(|it| it.needs_change()).count();
+        self.modal = Some(Modal::Advice {
+            hints: self.advice.clone(),
+            can_apply: pending > 0 && self.config_exists,
+        });
+        self.invalidate();
+    }
+
+    fn open_support_modal(&mut self) {
+        let mut body = format!(
+            "已完整支持 {} 款软件，{} 款在后续规划中。\n\n",
+            targets::ready_count(),
+            targets::planned_count()
+        );
+        for (ready, line) in targets::support_lines() {
+            let bullet = if ready { "● " } else { "○ " };
+            for (i, part) in wrap_units(&format!("{}{}", bullet, line), 74).into_iter().enumerate() {
+                if i == 0 {
+                    body.push_str(&part);
+                } else {
+                    body.push_str("   ");
+                    body.push_str(part.trim_start());
+                }
+                body.push('\n');
+            }
+        }
+        body.push('\n');
+        body.push_str("后续会按“配置方案 + 进程监视”逐个接入更多剪辑软件，\n只开放经过验证的优化项。");
+        self.modal = Some(Modal::Info {
+            title: "软件支持范围".to_string(),
+            body,
+        });
+        self.invalidate();
+    }
+
+    // ==================== 自动更新 ====================
+
+    fn update_button_label(&self) -> String {
+        match &self.update {
+            UpdateUi::Idle | UpdateUi::UpToDate | UpdateUi::Failed => "检查更新".to_string(),
+            UpdateUi::Checking => "检查中…".to_string(),
+            UpdateUi::Available(info) => format!("升级 v{}", info.version),
+            UpdateUi::Downloading { pct, .. } => match pct {
+                Some(p) => format!("下载中 {}%", p),
+                None => "下载中…".to_string(),
+            },
+        }
+    }
+
+    fn on_update_click(&mut self) {
+        if self.busy {
+            return;
+        }
+        match self.update.clone() {
+            UpdateUi::Available(info) => {
+                self.modal = Some(Modal::ConfirmUpdate { info });
+                self.invalidate();
+            }
+            UpdateUi::Checking | UpdateUi::Downloading { .. } => {}
+            _ => self.start_update_check(true),
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(self.update, UpdateUi::Checking | UpdateUi::Downloading { .. }) {
+            return;
+        }
+        self.update = UpdateUi::Checking;
+        if manual {
+            self.status_msg = "正在检查更新…".to_string();
+            self.status_kind = StatusKind::Info;
+        }
+        self.invalidate();
+        let events = self.update_events.clone();
+        let hwnd_val = self.hwnd as isize;
+        thread::spawn(move || {
+            let outcome = updater::check_latest();
+            push_update_event(&events, UpdateEvent::Checked { outcome, manual }, hwnd_val);
+        });
+    }
+
+    /// 自动检查：12 小时内不重复请求；启动后 6 秒首次触发，之后每 6 小时一次
+    fn maybe_auto_check(&mut self) {
+        if !matches!(self.update, UpdateUi::Idle | UpdateUi::UpToDate | UpdateUi::Failed) {
+            return;
+        }
+        let state = update_state_file();
+        let last = updater::last_auto_check(&state);
+        let now = unix_now();
+        if last > 0 && now.saturating_sub(last) < updater::AUTO_CHECK_INTERVAL_SECS {
+            return;
+        }
+        self.start_update_check(false);
+    }
+
+    fn start_download(&mut self, info: updater::ReleaseInfo) {
+        if self.busy {
+            return;
+        }
+        self.modal = Some(Modal::Updating {
+            title: "正在下载更新".to_string(),
+            message: format!("正在下载 v{} …", info.version),
+            progress: Some(0.0),
+        });
+        self.update = UpdateUi::Downloading {
+            info: info.clone(),
+            pct: Some(0),
+        };
+        self.invalidate();
+        let events = self.update_events.clone();
+        let hwnd_val = self.hwnd as isize;
+        thread::spawn(move || {
+            let dir = updater::default_download_dir();
+            let mut last_pct: Option<u8> = None;
+            let mut last_emit = Instant::now() - Duration::from_secs(5);
+            let res = updater::download_update(&info, &dir, &mut |done, total| {
+                let pct = total
+                    .map(|t| ((done.min(t) as f64 / t.max(1) as f64) * 100.0).min(100.0) as u8);
+                let now = Instant::now();
+                if pct != last_pct || now.duration_since(last_emit) >= Duration::from_millis(250) {
+                    last_pct = pct;
+                    last_emit = now;
+                    push_update_event(
+                        &events,
+                        UpdateEvent::Progress { downloaded: done, total },
+                        hwnd_val,
+                    );
+                }
+            });
+            match res {
+                Err(e) => push_update_event(&events, UpdateEvent::DownloadFailed(e), hwnd_val),
+                Ok(path) => match updater::apply_update(&path) {
+                    Ok(()) => push_update_event(&events, UpdateEvent::InstallReady, hwnd_val),
+                    Err(e) => push_update_event(&events, UpdateEvent::InstallFailed(e), hwnd_val),
+                },
+            }
+        });
+    }
+
+    fn on_update_events(&mut self) {
+        let events: Vec<UpdateEvent> = match self.update_events.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => Vec::new(),
+        };
+        for ev in events {
+            self.handle_update_event(ev);
+        }
+    }
+
+    fn handle_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Checked { outcome, manual } => {
+                updater::record_auto_check(&update_state_file());
+                match outcome {
+                    Ok(updater::CheckOutcome::Newer(info)) => {
+                        self.update = UpdateUi::Available(info.clone());
+                        self.status_msg =
+                            format!("发现新版本 v{}，点击“升级”按钮即可下载安装", info.version);
+                        self.status_kind = StatusKind::Info;
+                        if manual {
+                            self.modal = Some(Modal::ConfirmUpdate { info });
+                        } else if self.hidden {
+                            self.balloon(
+                                "RallyTune 发现新版本",
+                                &format!(
+                                    "v{} 已发布，点击托盘图标或右键菜单即可升级。",
+                                    info.version
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Ok(updater::CheckOutcome::UpToDate(v)) => {
+                        self.update = UpdateUi::UpToDate;
+                        if manual {
+                            self.status_msg = format!("当前已是最新版本 v{}", v);
+                            self.status_kind = StatusKind::Ok;
+                            self.modal = Some(Modal::Info {
+                                title: "检查更新".to_string(),
+                                body: format!(
+                                    "当前已是最新版本 v{}。\n\n新版本发布后会在后台自动检测，也可以在托盘右键菜单中随时检查。",
+                                    v
+                                ),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.update = UpdateUi::Idle;
+                        if manual {
+                            self.status_msg = format!("检查更新失败：{}", e);
+                            self.status_kind = StatusKind::Err;
+                            self.modal = Some(Modal::Info {
+                                title: "检查更新失败".to_string(),
+                                body: format!(
+                                    "{}\n\n请检查网络后重试，或前往 GitHub Releases 手动下载：\nhttps://github.com/sainabob/RallyTune/releases",
+                                    e
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            UpdateEvent::Progress { downloaded, total } => {
+                let pct = total.map(|t| {
+                    ((downloaded.min(t) as f64 / t.max(1) as f64) * 100.0).min(100.0) as f32 / 100.0
+                });
+                let pct_u8 = pct.map(|p| (p * 100.0).round() as u8);
+                if let UpdateUi::Downloading { info, .. } = self.update.clone() {
+                    self.update = UpdateUi::Downloading { info, pct: pct_u8 };
+                }
+                if let Some(Modal::Updating {
+                    message, progress, ..
+                }) = &mut self.modal
+                {
+                    *progress = pct;
+                    const MB: f64 = 1024.0 * 1024.0;
+                    *message = match total {
+                        Some(t) if t > 0 => format!(
+                            "已下载 {:.1} MB / {:.1} MB",
+                            downloaded.min(t) as f64 / MB,
+                            t as f64 / MB
+                        ),
+                        _ => format!("已下载 {:.1} MB", downloaded as f64 / MB),
+                    };
+                }
+            }
+            UpdateEvent::DownloadFailed(e) => {
+                self.update = UpdateUi::Failed;
+                self.modal = Some(Modal::Info {
+                    title: "下载更新失败".to_string(),
+                    body: format!(
+                        "{}\n\n请检查网络后重试，或前往 GitHub Releases 手动下载压缩包。",
+                        e
+                    ),
+                });
+            }
+            UpdateEvent::InstallFailed(e) => {
+                self.update = UpdateUi::Failed;
+                self.modal = Some(Modal::Info {
+                    title: "安装更新失败".to_string(),
+                    body: format!(
+                        "{}\n\n可前往 GitHub Releases 手动下载压缩包，退出 RallyTune 后替换程序文件。",
+                        e
+                    ),
+                });
+            }
+            UpdateEvent::InstallReady => {
+                // 新版本已启动，本进程立即退出
+                self.exiting = true;
+                self.remove_tray();
+                std::process::exit(0);
+            }
+        }
+        self.invalidate();
+    }
+
     fn on_close_requested(&mut self) {
         if self.busy {
+            if self.hidden {
+                self.show_window();
+            }
             self.set_status("正在处理，请稍候再关闭…", StatusKind::Warn);
-        } else {
+            return;
+        }
+        if self.exiting || !self.tray_added {
+            self.exiting = true;
             unsafe {
                 DestroyWindow(self.hwnd);
             }
+        } else {
+            // 关闭窗口不退出程序：隐藏到系统托盘继续后台监视
+            self.hide_to_tray();
         }
     }
 }
@@ -1535,6 +2500,10 @@ fn cv_shadow(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, blur: f32, alph
 // ======================== GDI 文本 / 输出 ========================
 
 unsafe fn draw_text(hdc: HDC, text: &str, rc: RECT, font: HFONT, color: u32, flags: u32) {
+    // 空字符串必须直接返回：DrawTextW 在 cch=0 时会按 NUL 结尾字符串读取空 Vec 的悬垂指针
+    if text.is_empty() {
+        return;
+    }
     let old = SelectObject(hdc, font);
     SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
@@ -1545,6 +2514,9 @@ unsafe fn draw_text(hdc: HDC, text: &str, rc: RECT, font: HFONT, color: u32, fla
 }
 
 unsafe fn measure_text(hdc: HDC, text: &str, font: HFONT) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
     let old = SelectObject(hdc, font);
     let wide: Vec<u16> = text.encode_utf16().collect();
     let mut sz = SIZE { cx: 0, cy: 0 };
@@ -1576,6 +2548,24 @@ fn status_color(kind: StatusKind) -> u32 {
         StatusKind::Ok => C_GREEN,
         StatusKind::Warn => C_AMBER,
         StatusKind::Err => C_RED,
+    }
+}
+
+fn advice_color(level: monitor::Level) -> u32 {
+    match level {
+        monitor::Level::Good => C_GREEN,
+        monitor::Level::Info => rgb(122, 172, 255),
+        monitor::Level::Recommend => C_AMBER,
+        monitor::Level::Warn => C_RED,
+    }
+}
+
+fn level_rank(level: monitor::Level) -> u8 {
+    match level {
+        monitor::Level::Good => 0,
+        monitor::Level::Info => 1,
+        monitor::Level::Recommend => 2,
+        monitor::Level::Warn => 3,
     }
 }
 
@@ -1796,6 +2786,45 @@ fn paint_canvas(app: &App, hdc: HDC, buf: &mut [u32], cw: i32, ch: i32) {
     ] {
         let hovered = app.hover == hit && enabled;
         paint_ghost_bg(app, buf, cw, ch, rect, hovered, !enabled);
+    }
+
+    // ---------- 更新按钮 ----------
+    let upd_available = matches!(app.update, UpdateUi::Available(_));
+    let upd_busy = matches!(
+        app.update,
+        UpdateUi::Checking | UpdateUi::Downloading { .. }
+    );
+    let upd_disabled = app.busy || upd_busy;
+    let upd_hover = app.hover == Hit::CheckUpdate && !upd_disabled;
+    if upd_available && !upd_disabled {
+        paint_primary_bg(app, buf, cw, ch, layout.update_btn, upd_hover, false);
+    } else {
+        paint_ghost_bg(app, buf, cw, ch, layout.update_btn, upd_hover, upd_disabled);
+    }
+
+    // ---------- 实时监视条 ----------
+    let mb = layout.monitor;
+    cv_round(buf, cw, ch, mb, s * 12.0, C_WHITE, 0.05);
+    cv_stroke(buf, cw, ch, mb, s * 12.0, C_WHITE, 0.09, s.max(1.0));
+    let worst = app
+        .advice
+        .iter()
+        .map(|a| a.level)
+        .max_by_key(|l| level_rank(*l))
+        .unwrap_or(monitor::Level::Info);
+    let lc = advice_color(worst);
+    let mdot = R::new(mb.l + i(18.0), mb.t + mb.h() / 2 - i(4.0), i(8.0), i(8.0));
+    cv_glow(buf, cw, ch, mdot, s * 4.0, s * 9.0, lc, 0.55);
+    cv_round(buf, cw, ch, mdot, s * 4.0, lc, 1.0);
+    for (rect, hit, enabled) in [
+        (layout.advice_btn, Hit::Advice, !app.busy),
+        (layout.support_btn, Hit::Support, !app.busy),
+    ] {
+        let hovered = app.hover == hit && enabled;
+        if hovered {
+            cv_round(buf, cw, ch, rect, s * 9.0, C_WHITE, 0.09);
+            cv_stroke(buf, cw, ch, rect, s * 9.0, C_WHITE, 0.16, s.max(1.0));
+        }
     }
 
     // ---------- 底部状态点 ----------
@@ -2025,7 +3054,7 @@ unsafe fn paint_text(app: &App, hdc: HDC, _cw: i32, _ch: i32) {
     );
     draw_text(
         hdc,
-        "剪辑配置调优 · 安全备份 · 一键回滚",
+        "剪辑配置调优 · 后台监视 · 自动升级",
         R::new(i(93.0), i(57.0), i(460.0), i(20.0)).to_rect(),
         app.fonts.brand_sub,
         C_TEXT2,
@@ -2279,6 +3308,106 @@ unsafe fn paint_text(app: &App, hdc: HDC, _cw: i32, _ch: i32) {
         );
     }
 
+    // ---------- 更新按钮文本 ----------
+    let upd_available = matches!(app.update, UpdateUi::Available(_));
+    let upd_busy = matches!(
+        app.update,
+        UpdateUi::Checking | UpdateUi::Downloading { .. }
+    );
+    let upd_disabled = app.busy || upd_busy;
+    let upd_hover = app.hover == Hit::CheckUpdate && !upd_disabled;
+    let upd_col = if upd_disabled && !upd_available {
+        rgb(112, 120, 140)
+    } else if upd_hover || upd_available {
+        C_WHITE
+    } else {
+        rgb(214, 221, 236)
+    };
+    draw_text(
+        hdc,
+        &app.update_button_label(),
+        layout.update_btn.to_rect(),
+        app.fonts.btn,
+        upd_col,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    // ---------- 实时监视条文本 ----------
+    let mb = layout.monitor;
+    let m = &app.metrics;
+    let total_items = app.items.len();
+    let pending_items = app.items.iter().filter(|it| it.needs_change()).count();
+    let monitor_text = if !m.running {
+        "实时监视 · 剪映未运行，启动后自动分析 CPU、内存与窗口响应".to_string()
+    } else {
+        format!(
+            "实时监视 · CPU {:.0}% · 内存 {:.1} GB · {} · 已优化 {}/{} 项",
+            m.cpu_pct,
+            m.mem_bytes as f64 / BYTES_PER_GB as f64,
+            if m.hung {
+                "窗口无响应"
+            } else {
+                "响应正常"
+            },
+            total_items.saturating_sub(pending_items),
+            total_items
+        )
+    };
+    draw_text(
+        hdc,
+        &monitor_text,
+        RECT {
+            left: mb.l + i(34.0),
+            top: mb.t,
+            right: layout.support_btn.l - i(8.0),
+            bottom: mb.b,
+        },
+        app.fonts.small,
+        if m.running && m.hung {
+            rgb(255, 170, 170)
+        } else {
+            rgb(206, 213, 228)
+        },
+        single_line(DT_LEFT) | DT_END_ELLIPSIS,
+    );
+    let actionable = app.advice.iter().filter(|a| a.actionable()).count();
+    let advice_label = if actionable > 0 {
+        format!("优化建议 ({})", actionable)
+    } else if m.running {
+        "运行良好".to_string()
+    } else {
+        "查看建议".to_string()
+    };
+    let advice_col = if actionable > 0 {
+        C_AMBER
+    } else if m.running {
+        C_GREEN
+    } else {
+        rgb(150, 172, 208)
+    };
+    let advice_hover = app.hover == Hit::Advice && !app.busy;
+    draw_text(
+        hdc,
+        &advice_label,
+        layout.advice_btn.to_rect(),
+        app.fonts.small,
+        if advice_hover { C_WHITE } else { advice_col },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let sup_hover = app.hover == Hit::Support && !app.busy;
+    draw_text(
+        hdc,
+        "支持范围",
+        layout.support_btn.to_rect(),
+        app.fonts.small,
+        if sup_hover {
+            C_WHITE
+        } else {
+            rgb(150, 172, 208)
+        },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
     // ---------- 底部状态行 ----------
     let sl = layout.status_line;
     let st_color = if app.status_kind == StatusKind::Info {
@@ -2499,6 +3628,21 @@ fn modal_button_specs(modal: &Modal) -> Vec<(&'static str, BtnStyle)> {
             ("确认回滚", BtnStyle::Danger),
         ],
         Modal::Info { .. } => vec![("关闭", BtnStyle::Secondary)],
+        Modal::Advice { can_apply, .. } => {
+            if *can_apply {
+                vec![
+                    ("关闭", BtnStyle::Secondary),
+                    ("一键优化", BtnStyle::Primary),
+                ]
+            } else {
+                vec![("关闭", BtnStyle::Secondary)]
+            }
+        }
+        Modal::ConfirmUpdate { .. } => vec![
+            ("稍后", BtnStyle::Secondary),
+            ("下载并安装", BtnStyle::Primary),
+        ],
+        Modal::Updating { .. } => Vec::new(),
     }
 }
 
@@ -2575,8 +3719,10 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
             ];
             (card, buttons, Vec::new())
         }
-        Modal::Info { .. } => {
-            let card = make_card(600.0, 240.0);
+        Modal::Info { body, .. } => {
+            let lines = body.split('\n').count() as f32;
+            let card_h = (150.0 + lines * 23.0).clamp(210.0, 600.0);
+            let card = make_card(600.0, card_h);
             let buttons = vec![R::new(
                 card.r - i(28.0) - i(104.0),
                 card.b - i(24.0) - i(40.0),
@@ -2585,11 +3731,53 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
             )];
             (card, buttons, Vec::new())
         }
+        Modal::Advice { hints, can_apply } => {
+            let lines = advice_lines(hints).len() as f32;
+            let body_h = (lines * 24.0).min(360.0);
+            let card_h = 88.0 + body_h + 16.0 + 40.0 + 24.0;
+            let card = make_card(660.0, card_h);
+            let y = card.b - i(24.0) - i(40.0);
+            let buttons = if *can_apply {
+                vec![
+                    R::new(
+                        card.r - i(28.0) - i(128.0) - i(10.0) - i(104.0),
+                        y,
+                        i(104.0),
+                        i(40.0),
+                    ),
+                    R::new(card.r - i(28.0) - i(128.0), y, i(128.0), i(40.0)),
+                ]
+            } else {
+                vec![R::new(card.r - i(28.0) - i(104.0), y, i(104.0), i(40.0))]
+            };
+            (card, buttons, Vec::new())
+        }
+        Modal::ConfirmUpdate { info } => {
+            let lines = confirm_update_lines(info).len() as f32;
+            let card_h = (112.0 + lines * 23.0 + 64.0).clamp(250.0, 470.0);
+            let card = make_card(600.0, card_h);
+            let y = card.b - i(24.0) - i(40.0);
+            let buttons = vec![
+                R::new(
+                    card.r - i(28.0) - i(140.0) - i(10.0) - i(104.0),
+                    y,
+                    i(104.0),
+                    i(40.0),
+                ),
+                R::new(card.r - i(28.0) - i(140.0), y, i(140.0), i(40.0)),
+            ];
+            (card, buttons, Vec::new())
+        }
+        Modal::Updating { .. } => {
+            let card = make_card(540.0, 186.0);
+            (card, Vec::new(), Vec::new())
+        }
     }
 }
 
 fn paint_modal_canvas(app: &App, _hdc: HDC, buf: &mut [u32], cw: i32, ch: i32, modal: &Modal) {
     let s = app.scale;
+    let i = |v: f32| -> i32 { app.i(v) };
     let (card, buttons, row_rects) = modal_geometry(s, modal);
 
     // 遮罩
@@ -2623,6 +3811,31 @@ fn paint_modal_canvas(app: &App, _hdc: HDC, buf: &mut [u32], cw: i32, ch: i32, m
         if let Some((_, style)) = specs.get(idx) {
             let hovered = app.hover == Hit::ModalBtn(idx);
             paint_modal_button_bg(app, buf, cw, ch, *rect, *style, hovered);
+        }
+    }
+
+    // 更新下载进度条
+    if let Modal::Updating { progress, .. } = modal {
+        let bar = R::new(
+            card.l + i(28.0),
+            card.t + i(132.0),
+            card.w() - i(56.0),
+            i(8.0),
+        );
+        cv_round(buf, cw, ch, bar, s * 4.0, C_WHITE, 0.10);
+        if let Some(p) = progress {
+            let p = p.clamp(0.0, 1.0);
+            if p > 0.0 {
+                let fw = ((bar.w() as f32 * p).round() as i32).max(i(8.0)).min(bar.w());
+                let fill = R {
+                    l: bar.l,
+                    t: bar.t,
+                    r: bar.l + fw,
+                    b: bar.b,
+                };
+                cv_glow(buf, cw, ch, fill, s * 4.0, s * 12.0, C_GRAD_BOT, 0.45);
+                cv_grad(buf, cw, ch, fill, s * 4.0, C_GRAD_TOP, C_GRAD_BOT, 1.0);
+            }
         }
     }
 }
@@ -2659,6 +3872,14 @@ unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
             ),
         ),
         Modal::Info { title, body } => (title.clone(), body.clone()),
+        Modal::Advice { .. } => ("运行监视与优化建议".to_string(), String::new()),
+        Modal::ConfirmUpdate { info } => (
+            format!("发现新版本 v{}", info.version),
+            String::new(),
+        ),
+        Modal::Updating {
+            title, message: body, ..
+        } => (title.clone(), body.clone()),
     };
 
     draw_text(
@@ -2680,44 +3901,137 @@ unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
         Modal::BackupPicker { .. } => card.t + i(102.0),
         Modal::WaitingClose { .. } => card.b - i(82.0),
         Modal::Info { .. } => card.b - i(76.0),
+        Modal::Advice { .. } => card.b - i(84.0),
+        Modal::ConfirmUpdate { .. } => card.b - i(84.0),
+        Modal::Updating { .. } => card.b - i(30.0),
         _ => card.b - i(80.0),
     };
-    if matches!(modal, Modal::Info { .. }) {
-        // 信息框里常有很长的路径：逐行绘制并加省略号，避免超出卡片
-        let line_h = i(23.0);
-        for (idx, line) in body.split('\n').enumerate() {
-            let y = body_top + idx as i32 * line_h;
-            if y + line_h > body_bottom + i(6.0) {
-                break;
+    match modal {
+        Modal::Info { .. } => {
+            // 信息框里常有很长的路径：逐行绘制并加省略号，避免超出卡片
+            let line_h = i(23.0);
+            for (idx, line) in body.split('\n').enumerate() {
+                let y = body_top + idx as i32 * line_h;
+                if y + line_h > body_bottom + i(6.0) {
+                    break;
+                }
+                draw_text(
+                    hdc,
+                    line,
+                    RECT {
+                        left: card.l + i(28.0),
+                        top: y,
+                        right: card.r - i(28.0),
+                        bottom: y + line_h,
+                    },
+                    app.fonts.modal_body,
+                    rgb(196, 203, 220),
+                    single_line(DT_LEFT) | DT_END_ELLIPSIS,
+                );
             }
+        }
+        Modal::Advice { hints, .. } => {
+            let lines = advice_lines(hints);
+            let line_h = i(24.0);
+            for (idx, (text, level)) in lines.iter().enumerate() {
+                let y = body_top + idx as i32 * line_h;
+                if y + line_h > body_bottom + i(10.0) {
+                    break;
+                }
+                let col = match level {
+                    monitor::Level::Good => C_GREEN,
+                    monitor::Level::Info => rgb(160, 178, 206),
+                    monitor::Level::Recommend => rgb(250, 200, 110),
+                    monitor::Level::Warn => rgb(255, 150, 150),
+                };
+                draw_text(
+                    hdc,
+                    text,
+                    RECT {
+                        left: card.l + i(28.0),
+                        top: y,
+                        right: card.r - i(28.0),
+                        bottom: y + line_h,
+                    },
+                    app.fonts.modal_body,
+                    col,
+                    single_line(DT_LEFT) | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        Modal::ConfirmUpdate { info } => {
+            let lines = confirm_update_lines(info);
+            let line_h = i(23.0);
+            for (idx, line) in lines.iter().enumerate() {
+                let y = body_top + idx as i32 * line_h;
+                if y + line_h > body_bottom + i(10.0) {
+                    break;
+                }
+                let col = if idx == 0 {
+                    C_ACCENT_SOFT
+                } else {
+                    rgb(196, 203, 220)
+                };
+                draw_text(
+                    hdc,
+                    line,
+                    RECT {
+                        left: card.l + i(28.0),
+                        top: y,
+                        right: card.r - i(28.0),
+                        bottom: y + line_h,
+                    },
+                    app.fonts.modal_body,
+                    col,
+                    single_line(DT_LEFT) | DT_END_ELLIPSIS,
+                );
+            }
+        }
+        Modal::Updating { progress, .. } => {
             draw_text(
                 hdc,
-                line,
+                &body,
                 RECT {
                     left: card.l + i(28.0),
-                    top: y,
+                    top: body_top,
                     right: card.r - i(28.0),
-                    bottom: y + line_h,
+                    bottom: body_top + i(26.0),
                 },
                 app.fonts.modal_body,
                 rgb(196, 203, 220),
                 single_line(DT_LEFT) | DT_END_ELLIPSIS,
             );
+            if let Some(p) = progress {
+                draw_text(
+                    hdc,
+                    &format!("{:.0}%", p.clamp(0.0, 1.0) * 100.0),
+                    RECT {
+                        left: card.l,
+                        top: card.t + i(98.0),
+                        right: card.r - i(28.0),
+                        bottom: card.t + i(118.0),
+                    },
+                    app.fonts.tiny,
+                    C_ACCENT_SOFT,
+                    single_line(DT_RIGHT),
+                );
+            }
         }
-    } else {
-        draw_text(
-            hdc,
-            &body,
-            RECT {
-                left: card.l + i(28.0),
-                top: body_top,
-                right: card.r - i(28.0),
-                bottom: body_bottom,
-            },
-            app.fonts.modal_body,
-            rgb(190, 198, 216),
-            DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK,
-        );
+        _ => {
+            draw_text(
+                hdc,
+                &body,
+                RECT {
+                    left: card.l + i(28.0),
+                    top: body_top,
+                    right: card.r - i(28.0),
+                    bottom: body_bottom,
+                },
+                app.fonts.modal_body,
+                rgb(190, 198, 216),
+                DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK,
+            );
+        }
     }
 
     // 备份列表行文本
@@ -2853,7 +4167,23 @@ unsafe extern "system" fn wndproc(h_wnd: HWND, msg: u32, w_param: usize, l_param
             DefWindowProcW(h_wnd, msg, w_param, l_param)
         }
         WM_TIMER => {
-            app.on_timer();
+            app.on_timer(w_param);
+            0
+        }
+        WM_APP_TRAY => {
+            match l_param as u32 {
+                WM_LBUTTONUP => app.show_window(),
+                WM_RBUTTONUP => app.show_tray_menu(),
+                _ => {}
+            }
+            0
+        }
+        WM_APP_SHOW => {
+            app.show_window();
+            0
+        }
+        WM_APP_UPDATE => {
+            app.on_update_events();
             0
         }
         WM_KEYDOWN => {
@@ -2871,6 +4201,7 @@ unsafe extern "system" fn wndproc(h_wnd: HWND, msg: u32, w_param: usize, l_param
             0
         }
         WM_DESTROY => {
+            app.on_destroy();
             PostQuitMessage(0);
             0
         }
@@ -2919,8 +4250,10 @@ fn silence_stdio() {
     }
 }
 
-pub fn run() {
+pub fn run(opts: RunOptions) {
     silence_stdio();
+    // 清理上次自动更新遗留的 .old 备份
+    updater::cleanup_old_exe();
     unsafe {
         // Per-monitor v2 DPI 感知，失败时退回系统级
         if SetProcessDpiAwarenessContext(-4isize) == 0 {
@@ -2928,10 +4261,46 @@ pub fn run() {
         }
     }
 
+    let class_name = to_wide("RallyTuneWindow");
+    // 单实例保护：已有实例在运行时唤起它的主窗口；自动更新重启时等待旧实例释放互斥体
+    let mutex_name = to_wide("Local\\RallyTune_SingleInstance");
+    let mut instance_mutex: *mut c_void = ptr::null_mut();
+    let mut attempts = 0;
+    loop {
+        let h = unsafe { CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr()) };
+        let err = unsafe { GetLastError() };
+        if h.is_null() {
+            break;
+        }
+        if err != ERROR_ALREADY_EXISTS {
+            instance_mutex = h;
+            break;
+        }
+        unsafe {
+            CloseHandle(h as isize);
+        }
+        if !opts.updated {
+            let existing = unsafe { FindWindowW(class_name.as_ptr(), ptr::null()) };
+            if !existing.is_null() {
+                unsafe {
+                    PostMessageW(existing, WM_APP_SHOW, 0, 0);
+                }
+            }
+            return;
+        }
+        attempts += 1;
+        if attempts >= 80 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
     let scale = compute_scale();
     let fonts = Fonts::new(scale);
-    let class_name = to_wide("RallyTuneWindow");
-    let title = to_wide("RallyTune 0.1 — 剪辑配置调优");
+    let title = to_wide(&format!(
+        "RallyTune {} — 剪辑配置调优",
+        updater::CURRENT_VERSION
+    ));
 
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let cursor = unsafe { LoadCursorW(ptr::null_mut(), 32512 as *const u16) };
@@ -3011,14 +4380,23 @@ pub fn run() {
     dwm_set_attr(hwnd, 36, &caption_text as *const u32 as *const c_void, 4);
 
     let mut app = Box::new(App::new(hwnd, scale, fonts, cursor, hand));
-    app.refresh();
     let app_ptr: *mut App = &mut *app;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
-        SetFocus(hwnd);
     }
+    app.refresh();
+    app.init_runtime(opts);
+    if opts.start_hidden && app.tray_added {
+        // 以 --tray 启动：不显示窗口，只在托盘后台运行
+        app.hidden = true;
+    } else {
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+            SetFocus(hwnd);
+        }
+    }
+    app.invalidate();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
@@ -3034,4 +4412,9 @@ pub fn run() {
     }
     app.fonts.destroy();
     drop(app);
+    if !instance_mutex.is_null() {
+        unsafe {
+            CloseHandle(instance_mutex as isize);
+        }
+    }
 }

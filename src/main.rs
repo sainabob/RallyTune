@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-//! RallyTune 0.1 — 剪辑软件配置调优工具
+//! RallyTune — 剪辑软件配置调优工具
 //!
 //! Author: sainabob    Copyright © 2026 Rallywork
 //!
@@ -12,9 +12,15 @@
 //! 5. 回读校验
 //! 6. 重新打开剪映
 //! 7. 支持 --rollback 回滚配置
-//! 8. 无参数启动图形界面（可逐项勾选优化项）
+//! 8. 无参数启动图形界面；--tray 直接驻留系统托盘后台监视
+//! 9. 后台监视剪映 CPU / 内存 / 窗口响应，卡顿风险时给出优化建议
+//! 10. 自动升级（GitHub Releases + WinHTTP + SHA-256 校验）
 
 mod gui;
+mod json;
+mod monitor;
+mod targets;
+mod updater;
 
 use std::env;
 use std::ffi::OsString;
@@ -1327,12 +1333,14 @@ pub fn rollback_config(backup_file: &Path) -> bool {
 // ======================== 输出 ========================
 
 fn show_help() {
-    println!("RallyTune 0.1 — 剪辑软件配置调优工具");
+    println!("RallyTune {} — 剪辑软件配置调优工具", env!("CARGO_PKG_VERSION"));
     println!("Author: sainabob    Copyright © 2026 Rallywork");
     println!("============================================================");
     println!();
     println!("用法：");
     println!("  RallyTune.exe                    # 打开图形界面（可逐项勾选）");
+    println!("  RallyTune.exe --tray             # 直接驻留系统托盘，后台监视剪映运行状态");
+    println!("  RallyTune.exe --updated          # 自动更新重启时使用：等待旧实例退出并清理旧版文件");
     println!("  RallyTune.exe --rollback <file>  # 回滚配置（file 为备份文件路径或文件名）");
     println!("  RallyTune.exe --dry-run          # 模拟运行（不关闭剪映、不写配置）");
     println!("  RallyTune.exe --list             # 列出可优化项及动态目标值");
@@ -1346,7 +1354,7 @@ fn show_help() {
     println!("  RallyTune.exe --rollback globalSetting-20261216-162314.bak");
     println!();
     println!("注意事项：");
-    println!("  - 不带参数启动图形界面；带参数时以命令行模式运行");
+    println!("  - 不带参数或仅带 --tray / --updated 时启动图形界面；其他参数以命令行模式运行");
     println!("  - prerenderCacheThreshold 按预渲染缓存盘剩余空间的 20% 动态计算（5–30 GB）");
     println!("  - --dry-run 只预览将要修改的项，不会关闭剪映、不会备份、不会写配置");
     println!("  - 实际优化前会备份当前配置到 backups/ 目录");
@@ -1401,7 +1409,16 @@ fn main() {
 
     // 无参数：启动图形界面
     if args.len() <= 1 {
-        gui::run();
+        gui::run(gui::RunOptions::default());
+        return;
+    }
+
+    // 启动参数仅包含图形界面开关：--tray 驻留托盘，--updated 为自动更新后的重启
+    if args[1..].iter().all(|a| a == "--tray" || a == "--updated") {
+        gui::run(gui::RunOptions {
+            start_hidden: args[1..].iter().any(|a| a == "--tray"),
+            updated: args[1..].iter().any(|a| a == "--updated"),
+        });
         return;
     }
 
@@ -1426,7 +1443,7 @@ fn run_cli(args: Vec<String>) {
             "--force" => force = true,
             "--list" => list = true,
             "--version" | "-V" => {
-                println!("RallyTune 0.1");
+                println!("RallyTune {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--rollback" => {

@@ -5,6 +5,11 @@
 # 运行时生成的数据
 /backups/
 /logs/
+/update_last_check.txt
+/*.old
+
+# 编辑器 / 工具元数据
+*.miora
 
 # 图标生成过程的预览图（可随时用 tools/make_icon.py preview 重新生成）
 /tools/preview/
