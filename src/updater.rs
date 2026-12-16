@@ -697,9 +697,374 @@ pub fn download_update(
     Ok(dest)
 }
 
+// ======================== 更新替换 / 启动自检 / 健康回退 ========================
+
+/// 新版本启动后需稳定运行多久（毫秒）才确认健康
+pub const HEALTH_CONFIRM_MS: u32 = 12_000;
+/// 旧进程监管新版本启动的最长时间（秒）
+pub const SUPERVISOR_TIMEOUT_SECS: u64 = 40;
+pub const PENDING_FILE: &str = "update_pending.txt";
+pub const ROLLBACK_NOTE_FILE: &str = "update_rollback.txt";
+
+/// 待确认的更新标记（写在用户状态目录，跨进程/跨重启保留）
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingUpdate {
+    /// 新版本号
+    pub version: String,
+    /// 被替换掉的旧版本号
+    pub from_version: String,
+    /// 1 = 刚替换完、等待首次启动；2 = 新版本已启动过（若再次看到说明上次未通过自检）
+    pub attempts: u32,
+    /// 上一版本 exe 路径（`RallyTune.exe.old`），回退时用
+    pub old_path: PathBuf,
+}
+
+/// 自动回退说明（重启后的恢复版本读取并弹窗提示）
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollbackNote {
+    pub failed_version: String,
+    pub restored_version: String,
+    pub reason: String,
+}
+
+/// 启动时的健康检查结论
+#[derive(Debug, Clone, PartialEq)]
+pub enum StartupAction {
+    None,
+    /// 本次是新版本首次启动：12 秒后确认健康
+    Confirming,
+    /// 上次启动的新版本未通过自检：文件已回退到上一版本，应启动 `restored_exe` 并退出本进程
+    RolledBack { note: RollbackNote, restored_exe: PathBuf },
+    RollbackFailed(String),
+}
+
+/// 旧进程等待新版本自检的结果
+#[derive(Debug, Clone, PartialEq)]
+pub enum SuperviseOutcome {
+    /// 新版本已确认健康（或存活超过监管窗口）
+    Healthy,
+    /// 新版本提前退出，已自动回退并拉起恢复版本
+    RolledBack(RollbackNote),
+    /// 回退/重启失败，旧版本应继续运行并提示用户
+    Failed(String),
+}
+
+/// apply_update 成功后返回的交接句柄（旧进程据此监管新版本）
+pub struct UpdateHandoff {
+    pub child: std::process::Child,
+    pub current_exe: PathBuf,
+    pub old_exe: PathBuf,
+    pub pending_path: PathBuf,
+    pub new_version: String,
+}
+
+pub fn pending_file(state_dir: &Path) -> PathBuf {
+    state_dir.join(PENDING_FILE)
+}
+
+pub fn rollback_note_file(state_dir: &Path) -> PathBuf {
+    state_dir.join(ROLLBACK_NOTE_FILE)
+}
+
+fn sibling(cur: &Path, suffix: &str) -> PathBuf {
+    let name = cur
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "RallyTune.exe".to_string());
+    cur.with_file_name(format!("{}.{}", name, suffix))
+}
+
+fn format_pending(p: &PendingUpdate) -> String {
+    format!(
+        "version={}\nfrom={}\nattempts={}\nold={}\n",
+        p.version,
+        p.from_version,
+        p.attempts,
+        p.old_path.display()
+    )
+}
+
+fn parse_pending(text: &str) -> Option<PendingUpdate> {
+    let mut version = None;
+    let mut from_version = None;
+    let mut attempts = None;
+    let mut old_path = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        match k.trim() {
+            "version" => version = Some(v.trim().to_string()),
+            "from" => from_version = Some(v.trim().to_string()),
+            "attempts" => attempts = Some(v.trim().parse::<u32>().ok()?),
+            "old" => old_path = Some(PathBuf::from(v.trim())),
+            _ => {}
+        }
+    }
+    let version: String = version?;
+    let from_version: String = from_version?;
+    let old_path: PathBuf = old_path?;
+    Some(PendingUpdate {
+        version,
+        from_version,
+        attempts: attempts?,
+        old_path,
+    })
+}
+
+pub fn read_pending(path: &Path) -> Option<PendingUpdate> {
+    fs::read_to_string(path).ok().and_then(|t| parse_pending(&t))
+}
+
+pub fn write_pending(path: &Path, p: &PendingUpdate) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("无法创建更新状态目录：{}", e))?;
+    }
+    fs::write(path, format_pending(p)).map_err(|e| format!("无法写入更新状态文件：{}", e))
+}
+
+fn write_rollback_note(state_dir: &Path, note: &RollbackNote) {
+    let _ = fs::create_dir_all(state_dir);
+    let reason = note.reason.replace(['\r', '\n'], " ");
+    let text = format!(
+        "failed={}\nrestored={}\nreason={}\n",
+        note.failed_version, note.restored_version, reason
+    );
+    let _ = fs::write(rollback_note_file(state_dir), text);
+}
+
+/// 读取并删除回退说明（供恢复后的进程弹窗提示）
+pub fn take_rollback_note(state_dir: &Path) -> Option<RollbackNote> {
+    let path = rollback_note_file(state_dir);
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let mut failed = None;
+    let mut restored = None;
+    let mut reason = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("failed=") {
+            failed = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("restored=") {
+            restored = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("reason=") {
+            reason = v.trim().to_string();
+        }
+    }
+    Some(RollbackNote {
+        failed_version: failed?,
+        restored_version: restored?,
+        reason,
+    })
+}
+
+/// 执行回退：当前 exe（失败的新版本）改名为 `.failed`，`.old` 换回 `cur`；
+/// 移除待确认标记并写入回退说明。
+pub fn rollback_update(
+    cur: &Path,
+    old: &Path,
+    pending_path: &Path,
+    state_dir: &Path,
+    failed_version: &str,
+    restored_version: &str,
+    reason: &str,
+) -> Result<RollbackNote, String> {
+    if !old.exists() {
+        return Err(format!("找不到上一版本文件：{}", old.display()));
+    }
+    let failed = sibling(cur, "failed");
+    if failed.exists() {
+        let _ = fs::remove_file(&failed);
+    }
+    fs::rename(cur, &failed).map_err(|e| format!("无法移走新版本程序：{}", e))?;
+    if let Err(e) = fs::rename(old, cur) {
+        // 恢复现场
+        let _ = fs::rename(&failed, cur);
+        return Err(format!("无法恢复上一版本程序：{}", e));
+    }
+    let _ = fs::remove_file(pending_path);
+    let note = RollbackNote {
+        failed_version: failed_version.to_string(),
+        restored_version: restored_version.to_string(),
+        reason: reason.to_string(),
+    };
+    write_rollback_note(state_dir, &note);
+    Ok(note)
+}
+
+/// 启动时清理更新遗留文件：存在待确认标记时保留 `.old`（供回退），否则一并清理
+pub fn cleanup_update_leftovers(cur: &Path, pending_path: &Path) {
+    let _ = fs::remove_file(sibling(cur, "new"));
+    if pending_path.exists() {
+        return;
+    }
+    for suffix in ["old", "failed"] {
+        let p = sibling(cur, suffix);
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
+/// 以 `--updated`（可选 `--rolledback`）参数重新拉起指定程序
+pub fn spawn_updated(exe: &Path, rolled_back: bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--updated");
+    if rolled_back {
+        cmd.arg("--rolledback");
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动 {}：{}", exe.display(), e))
+}
+
+/// 新版本启动时调用：根据待确认标记决定「继续自检」还是「自动回退」
+pub fn begin_startup_health(cur: &Path, pending_path: &Path, running_version: &str) -> StartupAction {
+    let p = match read_pending(pending_path) {
+        Some(p) => p,
+        None => {
+            if pending_path.exists() {
+                // 标记损坏：清理，不影响启动
+                let _ = fs::remove_file(pending_path);
+            }
+            return StartupAction::None;
+        }
+    };
+    if p.version != running_version {
+        // 标记对应的不是当前运行版本（例如用户手动换过程序）：清理过期标记，不动文件
+        let _ = fs::remove_file(pending_path);
+        return StartupAction::None;
+    }
+    if p.attempts <= 1 {
+        // 新版本首次启动：记为已启动过；若本次未确认健康就退出，下次启动将自动回退
+        let mut next = p;
+        next.attempts = 2;
+        let _ = write_pending(pending_path, &next);
+        return StartupAction::Confirming;
+    }
+    // attempts >= 2：上一次启动未通过自检
+    let state_dir = pending_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let reason = "启动后很快退出或崩溃".to_string();
+    match rollback_update(
+        cur,
+        &p.old_path,
+        pending_path,
+        &state_dir,
+        &p.version,
+        &p.from_version,
+        &reason,
+    ) {
+        Ok(note) => StartupAction::RolledBack {
+            note,
+            restored_exe: cur.to_path_buf(),
+        },
+        Err(e) => StartupAction::RollbackFailed(e),
+    }
+}
+
+/// 新版本通过启动自检：移除待确认标记，并稍后在后台清理 `.old` / `.failed`（旧进程可能尚未退出）
+pub fn confirm_healthy(pending_path: &Path, cur: &Path) {
+    let _ = fs::remove_file(pending_path);
+    let old = sibling(cur, "old");
+    let failed = sibling(cur, "failed");
+    let staged = sibling(cur, "new");
+    std::thread::spawn(move || {
+        for _ in 0..60 {
+            let _ = fs::remove_file(&staged);
+            let mut left = false;
+            for p in [&old, &failed] {
+                if p.exists() && fs::remove_file(p).is_err() {
+                    left = true;
+                }
+            }
+            if !left {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
+fn exit_desc(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(c) => format!("退出码 {}", c),
+        None => "进程异常终止".to_string(),
+    }
+}
+
+/// 旧进程监管新版本：等待新版本通过自检（标记被删除）；若新版本提前退出则自动回退并重启
+pub fn supervise_update(h: &mut UpdateHandoff, state_dir: &Path) -> SuperviseOutcome {
+    supervise_update_with(h, state_dir, &mut |exe| spawn_updated(exe, true))
+}
+
+fn supervise_update_with(
+    h: &mut UpdateHandoff,
+    state_dir: &Path,
+    spawn_restored: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> SuperviseOutcome {
+    let start = std::time::Instant::now();
+    loop {
+        if !h.pending_path.exists() {
+            return SuperviseOutcome::Healthy;
+        }
+        match h.child.try_wait() {
+            Ok(Some(status)) => {
+                let reason = format!("启动后很快退出（{}）", exit_desc(&status));
+                match rollback_update(
+                    &h.current_exe,
+                    &h.old_exe,
+                    &h.pending_path,
+                    state_dir,
+                    &h.new_version,
+                    CURRENT_VERSION,
+                    &reason,
+                ) {
+                    Ok(note) => match spawn_restored(&h.current_exe) {
+                        Ok(()) => return SuperviseOutcome::RolledBack(note),
+                        Err(e) => {
+                            return SuperviseOutcome::Failed(format!(
+                                "已恢复上一版本程序文件，但重新启动失败：{}\n\n请手动运行 RallyTune.exe。",
+                                e
+                            ))
+                        }
+                    },
+                    Err(e) => {
+                        return SuperviseOutcome::Failed(format!(
+                            "新版本启动失败，且自动回退未完成：{}\n\n请前往 GitHub Releases 手动下载并重新安装。",
+                            e
+                        ))
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if h.pending_path.exists() {
+                    return SuperviseOutcome::Failed(format!("无法确认新版本运行状态：{}", e));
+                }
+                return SuperviseOutcome::Healthy;
+            }
+        }
+        if start.elapsed() >= std::time::Duration::from_secs(SUPERVISOR_TIMEOUT_SECS) {
+            // 新版本进程仍存活，视为交接成功
+            return SuperviseOutcome::Healthy;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// 用新版本替换当前正在运行的程序，并启动新进程（带 --updated 参数）。
-/// 调用成功后当前进程应立即退出。
-pub fn apply_update(new_exe: &Path) -> Result<(), String> {
+/// 会先写出待确认标记；`before_spawn` 在替换完成、启动新版本之前调用（用于释放单实例互斥体）。
+/// 调用成功后应监管 `UpdateHandoff`（`supervise_update`），成功或回退后本进程再退出。
+pub fn apply_update(
+    new_exe: &Path,
+    new_version: &str,
+    state_dir: &Path,
+    before_spawn: &mut dyn FnMut(),
+) -> Result<UpdateHandoff, String> {
     let cur = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{}", e))?;
     let dir = cur
         .parent()
@@ -711,39 +1076,71 @@ pub fn apply_update(new_exe: &Path) -> Result<(), String> {
         .to_string();
     let staged = dir.join(format!("{}.new", name));
     let old = dir.join(format!("{}.old", name));
+    let pending_path = pending_file(state_dir);
     let _ = fs::remove_file(&staged);
     fs::copy(new_exe, &staged)
         .map_err(|e| format!("写入新版本失败（程序目录可能没有写入权限）：{}", e))?;
 
+    let pending = PendingUpdate {
+        version: new_version.to_string(),
+        from_version: CURRENT_VERSION.to_string(),
+        attempts: 1,
+        old_path: old.clone(),
+    };
+    if let Err(e) = write_pending(&pending_path, &pending) {
+        let _ = fs::remove_file(&staged);
+        return Err(e);
+    }
+
     let _ = fs::remove_file(&old);
     if let Err(e) = fs::rename(&cur, &old) {
         let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&pending_path);
         return Err(format!("无法替换正在运行的程序：{}", e));
     }
     if let Err(e) = fs::rename(&staged, &cur) {
         // 回滚到旧版本
         let _ = fs::rename(&old, &cur);
         let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&pending_path);
         return Err(format!("替换程序失败：{}", e));
     }
+    // 文件替换完成：先释放单实例互斥体，再启动新版本
+    before_spawn();
     let mut cmd = std::process::Command::new(&cur);
     cmd.arg("--updated");
-    if let Err(e) = cmd.spawn() {
-        let _ = fs::remove_file(&cur);
-        let _ = fs::rename(&old, &cur);
-        return Err(format!("启动新版本失败：{}", e));
+    match cmd.spawn() {
+        Ok(child) => Ok(UpdateHandoff {
+            child,
+            current_exe: cur,
+            old_exe: old,
+            pending_path,
+            new_version: new_version.to_string(),
+        }),
+        Err(e) => {
+            let _ = fs::remove_file(&cur);
+            let _ = fs::rename(&old, &cur);
+            let _ = fs::remove_file(&pending_path);
+            Err(format!("启动新版本失败：{}", e))
+        }
     }
-    Ok(())
 }
 
-/// 启动时清理上次自更新遗留的 `.old` 文件
-pub fn cleanup_old_exe() {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(name) = cur.file_name() {
-            let old = cur.with_file_name(format!("{}.old", name.to_string_lossy()));
-            if old.exists() {
-                let _ = fs::remove_file(old);
-            }
+/// 旧版本留下的 `update_last_check.txt` 迁移到用户状态目录（新位置已有则删除旧文件）
+pub fn migrate_legacy_state(state_dir: &Path, legacy_last_check: &Path) {
+    let new_path = state_dir.join("update_last_check.txt");
+    if new_path.exists() {
+        if legacy_last_check.exists() {
+            let _ = fs::remove_file(legacy_last_check);
+        }
+        return;
+    }
+    if legacy_last_check.exists() {
+        let _ = fs::create_dir_all(state_dir);
+        if fs::rename(legacy_last_check, &new_path).is_err()
+            && fs::copy(legacy_last_check, &new_path).is_ok()
+        {
+            let _ = fs::remove_file(legacy_last_check);
         }
     }
 }
@@ -884,6 +1281,283 @@ mod tests {
             got,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rallytune-test-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_pending_roundtrip() {
+        let dir = temp_dir("pending");
+        let path = dir.join(PENDING_FILE);
+        let p = PendingUpdate {
+            version: "9.9.9".to_string(),
+            from_version: "0.2.0".to_string(),
+            attempts: 1,
+            old_path: dir.join("RallyTune.exe.old"),
+        };
+        write_pending(&path, &p).unwrap();
+        assert_eq!(read_pending(&path), Some(p));
+        assert_eq!(parse_pending("garbage"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_health_first_start_confirms_healthy() {
+        let dir = temp_dir("health-ok");
+        let pending = dir.join(PENDING_FILE);
+        let cur = dir.join("RallyTune.exe");
+        fs::write(&cur, "new").unwrap();
+        let p = PendingUpdate {
+            version: "0.2.1".to_string(),
+            from_version: "0.2.0".to_string(),
+            attempts: 1,
+            old_path: dir.join("RallyTune.exe.old"),
+        };
+        write_pending(&pending, &p).unwrap();
+        assert_eq!(
+            begin_startup_health(&cur, &pending, "0.2.1"),
+            StartupAction::Confirming
+        );
+        assert_eq!(read_pending(&pending).unwrap().attempts, 2);
+        confirm_healthy(&pending, &cur);
+        assert!(!pending.exists());
+        // 确认后再次启动不再进入自检
+        assert_eq!(
+            begin_startup_health(&cur, &pending, "0.2.1"),
+            StartupAction::None
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_health_crash_on_second_start_rolls_back() {
+        let dir = temp_dir("health-crash");
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let pending = pending_file(&state);
+        let cur = dir.join("RallyTune.exe");
+        let old = dir.join("RallyTune.exe.old");
+        fs::write(&cur, "NEW-BROKEN").unwrap();
+        fs::write(&old, "OLD-GOOD").unwrap();
+        write_pending(
+            &pending,
+            &PendingUpdate {
+                version: "0.2.1".to_string(),
+                from_version: "0.2.0".to_string(),
+                attempts: 2,
+                old_path: old.clone(),
+            },
+        )
+        .unwrap();
+        match begin_startup_health(&cur, &pending, "0.2.1") {
+            StartupAction::RolledBack { note, restored_exe } => {
+                assert_eq!(note.failed_version, "0.2.1");
+                assert_eq!(note.restored_version, "0.2.0");
+                assert!(note.reason.contains("退出或崩溃"));
+                assert_eq!(restored_exe, cur);
+            }
+            other => panic!("应触发自动回退：{:?}", other),
+        }
+        assert_eq!(fs::read_to_string(&cur).unwrap(), "OLD-GOOD");
+        assert!(!old.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("RallyTune.exe.failed")).unwrap(),
+            "NEW-BROKEN"
+        );
+        assert!(!pending.exists());
+        let note = take_rollback_note(&state).expect("应写入回退说明");
+        assert_eq!(note.failed_version, "0.2.1");
+        assert_eq!(note.restored_version, "0.2.0");
+        assert!(take_rollback_note(&state).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_health_version_mismatch_clears_marker() {
+        let dir = temp_dir("health-mismatch");
+        let pending = dir.join(PENDING_FILE);
+        let cur = dir.join("RallyTune.exe");
+        let old = dir.join("RallyTune.exe.old");
+        fs::write(&cur, "CUR").unwrap();
+        fs::write(&old, "OLD").unwrap();
+        write_pending(
+            &pending,
+            &PendingUpdate {
+                version: "9.9.9".to_string(),
+                from_version: "0.2.0".to_string(),
+                attempts: 2,
+                old_path: old.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            begin_startup_health(&cur, &pending, "0.2.0"),
+            StartupAction::None
+        );
+        assert!(!pending.exists());
+        assert_eq!(fs::read_to_string(&cur).unwrap(), "CUR");
+        assert!(old.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_health_missing_old_reports_failure() {
+        let dir = temp_dir("health-noold");
+        let pending = dir.join(PENDING_FILE);
+        let cur = dir.join("RallyTune.exe");
+        fs::write(&cur, "NEW").unwrap();
+        write_pending(
+            &pending,
+            &PendingUpdate {
+                version: "0.2.1".to_string(),
+                from_version: "0.2.0".to_string(),
+                attempts: 2,
+                old_path: dir.join("RallyTune.exe.old"),
+            },
+        )
+        .unwrap();
+        match begin_startup_health(&cur, &pending, "0.2.1") {
+            StartupAction::RollbackFailed(msg) => assert!(msg.contains("上一版本")),
+            other => panic!("应报告回退失败：{:?}", other),
+        }
+        // 当前程序文件未被破坏
+        assert_eq!(fs::read_to_string(&cur).unwrap(), "NEW");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_supervisor_rolls_back_when_child_exits_early() {
+        let dir = temp_dir("supervise");
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let cur = dir.join("RallyTune.exe");
+        let old = dir.join("RallyTune.exe.old");
+        let pending = pending_file(&state);
+        fs::write(&cur, "NEW").unwrap();
+        fs::write(&old, "OLD").unwrap();
+        write_pending(
+            &pending,
+            &PendingUpdate {
+                version: "0.2.1".to_string(),
+                from_version: "0.2.0".to_string(),
+                attempts: 1,
+                old_path: old.clone(),
+            },
+        )
+        .unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "exit 3"])
+            .spawn()
+            .unwrap();
+        let mut h = UpdateHandoff {
+            child,
+            current_exe: cur.clone(),
+            old_exe: old.clone(),
+            pending_path: pending.clone(),
+            new_version: "0.2.1".to_string(),
+        };
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let out = supervise_update_with(&mut h, &state, &mut |exe| {
+            spawned.push(exe.to_path_buf());
+            Ok(())
+        });
+        match out {
+            SuperviseOutcome::RolledBack(note) => {
+                assert_eq!(note.failed_version, "0.2.1");
+                assert_eq!(note.restored_version, CURRENT_VERSION);
+                assert!(note.reason.contains("退出"));
+            }
+            other => panic!("监管器应触发回退：{:?}", other),
+        }
+        assert_eq!(spawned, vec![cur.clone()]);
+        assert_eq!(fs::read_to_string(&cur).unwrap(), "OLD");
+        assert_eq!(
+            fs::read_to_string(dir.join("RallyTune.exe.failed")).unwrap(),
+            "NEW"
+        );
+        assert!(!pending.exists());
+        assert!(take_rollback_note(&state).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_supervisor_healthy_when_marker_already_gone() {
+        let dir = temp_dir("supervise-ok");
+        let state = dir.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let cur = dir.join("RallyTune.exe");
+        fs::write(&cur, "NEW").unwrap();
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut h = UpdateHandoff {
+            child,
+            current_exe: cur.clone(),
+            old_exe: dir.join("RallyTune.exe.old"),
+            pending_path: pending_file(&state),
+            new_version: "0.2.1".to_string(),
+        };
+        let mut called = false;
+        let out = supervise_update_with(&mut h, &state, &mut |_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(out, SuperviseOutcome::Healthy);
+        assert!(!called);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cleanup_update_leftovers_keeps_old_while_pending() {
+        let dir = temp_dir("cleanup");
+        let cur = dir.join("RallyTune.exe");
+        let old = dir.join("RallyTune.exe.old");
+        let failed = dir.join("RallyTune.exe.failed");
+        let staged = dir.join("RallyTune.exe.new");
+        let pending = dir.join(PENDING_FILE);
+        for p in [&cur, &old, &failed, &staged] {
+            fs::write(p, "x").unwrap();
+        }
+        fs::write(&pending, "version=0.2.1\n").unwrap();
+        cleanup_update_leftovers(&cur, &pending);
+        assert!(old.exists(), "有待确认标记时应保留 .old 供回退");
+        assert!(!staged.exists());
+        assert!(failed.exists());
+        fs::remove_file(&pending).unwrap();
+        cleanup_update_leftovers(&cur, &pending);
+        assert!(!old.exists());
+        assert!(!failed.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migrate_legacy_state() {
+        let dir = temp_dir("migrate");
+        let state = dir.join("state");
+        let legacy = dir.join("update_last_check.txt");
+        fs::write(&legacy, "1797433739").unwrap();
+        migrate_legacy_state(&state, &legacy);
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(state.join("update_last_check.txt")).unwrap(),
+            "1797433739"
+        );
+        // 新位置已有数据时，旧文件被清理、新数据保持不变
+        fs::write(state.join("update_last_check.txt"), "111").unwrap();
+        fs::write(&legacy, "222").unwrap();
+        migrate_legacy_state(&state, &legacy);
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(state.join("update_last_check.txt")).unwrap(),
+            "111"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

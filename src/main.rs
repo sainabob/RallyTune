@@ -15,6 +15,7 @@
 //! 8. 无参数启动图形界面；--tray 直接驻留系统托盘后台监视
 //! 9. 后台监视剪映 CPU / 内存 / 窗口响应，卡顿风险时给出优化建议
 //! 10. 自动升级（GitHub Releases + WinHTTP + SHA-256 校验）
+//! 11. 更新启动自检与健康回退（新版本未通过自检时自动恢复上一版本）
 
 mod gui;
 mod json;
@@ -310,6 +311,25 @@ pub fn runtime_base_dir() -> PathBuf {
 
 pub fn backup_dir() -> PathBuf {
     runtime_base_dir().join("backups")
+}
+
+/// 用户级状态目录（自动更新标记 / 检查节流状态）：`%LOCALAPPDATA%\RallyTune`。
+/// 不放在 exe 目录，避免程序装在只读位置（如 Program Files）时状态写入失败；
+/// 依次回退到 `%TEMP%\RallyTune`、exe 所在目录。
+pub fn state_dir() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            candidates.push(PathBuf::from(local).join("RallyTune"));
+        }
+    }
+    candidates.push(env::temp_dir().join("RallyTune"));
+    for dir in candidates {
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    runtime_base_dir()
 }
 
 pub fn log_dir() -> PathBuf {
@@ -1341,6 +1361,7 @@ fn show_help() {
     println!("  RallyTune.exe                    # 打开图形界面（可逐项勾选）");
     println!("  RallyTune.exe --tray             # 直接驻留系统托盘，后台监视剪映运行状态");
     println!("  RallyTune.exe --updated          # 自动更新重启时使用：等待旧实例退出并清理旧版文件");
+    println!("  RallyTune.exe --rolledback       # 自动回退后重启时使用：显示已回退提示");
     println!("  RallyTune.exe --rollback <file>  # 回滚配置（file 为备份文件路径或文件名）");
     println!("  RallyTune.exe --dry-run          # 模拟运行（不关闭剪映、不写配置）");
     println!("  RallyTune.exe --list             # 列出可优化项及动态目标值");
@@ -1354,7 +1375,8 @@ fn show_help() {
     println!("  RallyTune.exe --rollback globalSetting-20261216-162314.bak");
     println!();
     println!("注意事项：");
-    println!("  - 不带参数或仅带 --tray / --updated 时启动图形界面；其他参数以命令行模式运行");
+    println!("  - 不带参数或仅带 --tray / --updated / --rolledback 时启动图形界面；其他参数以命令行模式运行");
+    println!("  - 自动更新状态文件保存在 %LOCALAPPDATA%\\RallyTune（旧版在 exe 目录的会自动迁移）");
     println!("  - prerenderCacheThreshold 按预渲染缓存盘剩余空间的 20% 动态计算（5–30 GB）");
     println!("  - --dry-run 只预览将要修改的项，不会关闭剪映、不会备份、不会写配置");
     println!("  - 实际优化前会备份当前配置到 backups/ 目录");
@@ -1413,11 +1435,16 @@ fn main() {
         return;
     }
 
-    // 启动参数仅包含图形界面开关：--tray 驻留托盘，--updated 为自动更新后的重启
-    if args[1..].iter().all(|a| a == "--tray" || a == "--updated") {
+    // 启动参数仅包含图形界面开关：
+    // --tray 驻留托盘；--updated 为自动更新后的重启；--rolledback 表示更新失败后自动回退的恢复进程
+    if args[1..]
+        .iter()
+        .all(|a| matches!(a.as_str(), "--tray" | "--updated" | "--rolledback"))
+    {
         gui::run(gui::RunOptions {
             start_hidden: args[1..].iter().any(|a| a == "--tray"),
             updated: args[1..].iter().any(|a| a == "--updated"),
+            rolled_back: args[1..].iter().any(|a| a == "--rolledback"),
         });
         return;
     }

@@ -13,7 +13,7 @@
 <p align="center"><sub>深色玻璃风格 · 参考剪映专业版：深色底 + 多层渐变光晕、圆角卡片、青蓝渐变主按钮、实时监视条</sub></p>
 
 - **产品名称**：RallyTune
-- **版本**：0.2.0
+- **版本**：0.2.1
 - **作者**：sainabob
 - **版权**：Copyright © 2026 Rallywork
 - **平台**：Windows 10/11 x64（macOS 版暂未实现）
@@ -26,7 +26,7 @@
 - **系统托盘与后台常驻**：关闭窗口不再退出，而是隐藏到托盘继续监视；支持开机自启（后台模式）与单实例唤起
 - **实时运行监视**：每 2 秒采样剪映主进程的 **CPU 占用、内存占用（GB / 占物理内存百分比）、窗口是否无响应**，在主界面监视条和托盘提示中实时显示
 - **卡顿优化建议**：根据采样结果与待优化项、缓存盘剩余空间自动生成分级建议（良好 / 提示 / 建议 / 警告）；窗口无响应、内存或 CPU 持续偏高时在托盘中弹出气泡提醒，主界面出现“优化建议 (N)”按钮，可一键跳转优化
-- **自动升级**：启动后自动检查 GitHub Releases（12 小时内不重复请求），发现新版本可一键下载、校验 SHA-256、自动替换并重启到新版本；也可随时手动“检查更新”
+- **自动升级**：启动后自动检查 GitHub Releases（12 小时内不重复请求），发现新版本可一键下载、校验 SHA-256、自动替换并重启到新版本；也可随时手动“检查更新”。新版本需通过 12 秒启动自检才算升级成功，启动即崩溃会自动回退到上一版本并弹窗提示
 - **逐项可勾选**：每个优化项都有独立复选框，默认勾选“当前值 ≠ 目标值”的项目，可自由增删后再应用
 - **动态目标值**：`prerenderCacheThreshold` 不再写死，而是按预渲染缓存所在磁盘的**实际剩余空间**计算
 - **安全备份**：应用前自动把 `globalSetting` 备份到 `backups/`（带时间戳与 `.meta` 说明）
@@ -154,8 +154,13 @@ RallyTune 驻留后台（或窗口打开）时，每 **2 秒**采样一次剪映
 - **下载与安装**：
   - 弹窗展示不可取消的进度条：`已下载 X MB / Y MB` 与百分比
   - 下载到 `%TEMP%\RallyTune-update\RallyTune.exe`；完成后再下载同目录的 `RallyTune.exe.sha256` 并计算本地文件 SHA-256 进行比对，不一致会删除文件并报错
-  - 校验通过后：当前 exe 改名为 `RallyTune.exe.old` → 新文件放到当前 exe 位置 → 以 `--updated` 参数启动新版本 → 旧进程退出；新版本启动时会等待旧实例释放单实例互斥体，并清理 `.old` 文件
-  - 替换任一步骤失败都会尝试回滚改名并弹窗提示手动下载
+  - 校验通过后：写出待确认标记（`update_pending.txt`）→ 当前 exe 改名为 `RallyTune.exe.old` → 新文件放到当前 exe 位置 → 旧进程释放单实例互斥体并以 `--updated` 参数启动新版本 → 旧进程隐藏窗口、移除托盘图标，转入后台监管（不立即退出）
+  - 替换任一步骤失败都会尝试回滚改名、清理待确认标记并弹窗提示手动下载
+- **启动自检与健康回退**：
+  - 新版本启动后需连续正常运行 **12 秒**才算通过自检：届时删除待确认标记，并清理 `.old` / `.failed` 文件
+  - 若新版本启动即崩溃、被杀或很快退出：仍在后台监管的旧进程（最多等待 40 秒）会立即发现，把失败的新程序改名为 `RallyTune.exe.failed`，将 `.old` 换回 `RallyTune.exe`，再以 `--updated --rolledback` 拉起恢复版本；由恢复版本弹窗提示“已自动回退到上一版本”
+  - 若旧进程也已不在（例如期间重启或断电）：下次启动时若发现同一新版本已经启动过一次却仍未通过自检，会在创建窗口前直接完成同样的文件回退并重启恢复版本
+  - 若回退本身失败（如目录无写入权限、文件被占用）：旧进程继续运行并弹窗说明原因，同时给出 Releases 手动下载地址
 - **失败提示**：未发布任何版本、GitHub API 频率限制、网络不可达或超时等都会给出中文原因，并给出 Releases 页面地址
 - **网络**：使用 WinHTTP（支持系统代理，也会读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 环境变量，忽略 `socks://`）；自动跟随 302 重定向
 - **发布资产约定**（自动升级依赖）：
@@ -173,6 +178,12 @@ RallyTune 驻留后台（或窗口打开）时，每 **2 秒**采样一次剪映
 <p align="center">
   <img src="docs/screenshot-update-check.jpg" width="520" alt="检查更新：仓库尚未发布任何版本">
 </p>
+
+<p align="center">
+  <img src="docs/screenshot-rollback.jpg" width="520" alt="更新失败后自动回退提示">
+</p>
+
+<p align="center"><sub>新版本未能通过启动自检时，恢复版本启动后弹出的回退提示（通过模拟未通过自检的待确认标记走完真实回退流程）</sub></p>
 
 ## 软件支持范围
 
@@ -238,6 +249,7 @@ python tools/make_icon.py export mono        # 备选：R 字母 + 速度弧
 RallyTune.exe                         :: 打开图形界面
 RallyTune.exe --tray                  :: 不显示窗口，直接驻留托盘后台监视 + 自动检查更新
 RallyTune.exe --updated               :: 自动更新重启时使用（等待旧实例退出并清理旧版 exe）
+RallyTune.exe --rolledback            :: 自动回退后重启时使用（显示“已自动回退”提示）
 RallyTune.exe --list                  :: 列出优化项、当前值、动态目标值与计算依据
 RallyTune.exe --dry-run               :: 只预览将修改的项，不关闭剪映、不备份、不写配置
 RallyTune.exe --force                 :: 不询问，直接强制关闭剪映后优化
@@ -246,7 +258,7 @@ RallyTune.exe --version               :: 显示版本
 RallyTune.exe --help                  :: 显示帮助
 ```
 
-> 仅带 `--tray` / `--updated`（或其组合）时进入图形界面模式；带其他参数时以命令行模式运行。
+> 仅带 `--tray` / `--updated` / `--rolledback`（或其组合）时进入图形界面模式；带其他参数时以命令行模式运行。
 
 ## 数据目录
 
@@ -254,8 +266,9 @@ RallyTune.exe --help                  :: 显示帮助
 
 ```
 RallyTune.exe
-RallyTune.exe.old                         自动更新时临时保留的旧版本（下次启动自动清理）
-update_last_check.txt                     上次自动检查更新的 Unix 时间戳（用于 12 小时节流）
+RallyTune.exe.old                         自动更新时临时保留的旧版本（通过 12 秒自检后自动清理）
+RallyTune.exe.failed                      未通过自检的失败版本（回退后启动恢复版本时自动清理）
+RallyTune.exe.new                         替换过程中的中间文件（异常中断后下次启动清理）
 backups/
   globalSetting-YYYYMMDD-HHMMSS.bak        优化前备份
   globalSetting-YYYYMMDD-HHMMSS.bak.meta   备份元数据
@@ -265,7 +278,17 @@ logs/
   rollback-YYYYMMDD-HHMMSS.log             回滚记录
 ```
 
-自动更新下载的临时文件位于 `%TEMP%\RallyTune-update\`。
+用户状态目录 `%LOCALAPPDATA%\RallyTune\`（不可写时依次回退到 `%TEMP%\RallyTune` 与 exe 所在目录）：
+
+```
+update_last_check.txt                     上次自动检查更新的 Unix 时间戳（用于 12 小时节流）
+update_pending.txt                        待确认的更新标记（新版本、旧版本、尝试次数、.old 路径）
+update_rollback.txt                       自动回退说明（恢复版本读取后删除）
+```
+
+- 状态文件与备份/日志分开存放：程序放在只读安装目录时，更新检查节流与自检标记仍可正常写入
+- 从 0.2.0 升级时，exe 目录下的旧 `update_last_check.txt` 会在首次启动时自动迁移到 `%LOCALAPPDATA%\RallyTune\` 并删除旧文件
+- 自动更新下载的临时文件位于 `%TEMP%\RallyTune-update\`
 
 配置文件读取路径为 `%LOCALAPPDATA%\JianyingPro\User Data\Config\globalSetting`，剪映程序路径按“运行中进程 → 注册表卸载信息 → 常见安装路径 → 安装目录扫描（取版本号最大）”动态定位。
 
@@ -281,7 +304,7 @@ cargo test
 # 产物：target/release/RallyTune.exe
 ```
 
-当前测试：25 个单元测试通过；另有 3 个默认忽略的联网测试（GitHub API 检查、带重定向的文件下载、真实发布包 SHA-256），可用 `cargo test -- --ignored` 手动运行。
+当前测试：34 个单元测试通过；另有 3 个默认忽略的联网测试（GitHub API 检查、带重定向的文件下载、真实发布包 SHA-256），可用 `cargo test -- --ignored` 手动运行。
 
 版本资源（产品名 / 作者 / 版权 / 版本号）由 `build.rs` + `resource.rc` 写入 exe，**零第三方 crate 依赖**：
 优先使用 PATH 中的 `windres`；否则使用 Windows SDK 的 `rc.exe` + Visual Studio 的 `cvtres.exe`；都找不到时只给出警告，不影响构建。
@@ -321,7 +344,9 @@ git push origin main --tags
 - 当前仅支持 Windows（使用了 kernel32/advapi32/user32/gdi32/shell32/winhttp/bcrypt 的 Win32 FFI）
 - 剪映版本升级后配置键名可能变化，不存在的键会被跳过并在界面显示“配置中不存在”
 - 建议规则基于单进程采样与常见阈值，仅作为卡顿排查参考，不会自动结束或修改剪映
-- 自动更新目前只替换 `RallyTune.exe` 本体（不更新 README、assets 等附带文件），且没有代码签名证书，首次运行可能触发 SmartScreen 提示
+- 自动更新目前只替换 `RallyTune.exe` 本体（不更新 README、assets 等附带文件），且没有代码签名证书，首次运行可能触发 SmartScreen 提示；替换需要程序目录可写（放在 `Program Files` 下会失败并弹窗提示手动下载）
+- 自动更新尚未做发布者签名验证：SHA-256 校验能防止下载损坏，但它与 exe 来自同一个 Release，无法防仓库账号被盗后的替换；对高安全要求场景请手动核对 Release 页面
+- 健康回退以“新版本连续运行 12 秒”和“旧进程监管 40 秒”为判据，极端情况下（新版本 12 秒后才崩溃）不会被自动回退
 - 若 Windows 通知设置中关闭了托盘气泡通知，隐藏到托盘与发现新版本的气泡可能不会显示，此时可随时打开主窗口查看状态
 
 ## macOS 支持（规划）

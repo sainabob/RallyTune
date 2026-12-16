@@ -13,6 +13,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -196,6 +197,7 @@ const TIMER_MANUAL: usize = 1;
 const TIMER_MONITOR: usize = 2;
 const TIMER_BOOT: usize = 3;
 const TIMER_AUTO_UPDATE: usize = 4;
+const TIMER_HEALTH: usize = 5;
 const VK_ESCAPE: usize = 0x1B;
 
 #[link(name = "kernel32")]
@@ -462,6 +464,8 @@ pub struct RunOptions {
     pub start_hidden: bool,
     /// 由自动更新拉起的重启（`--updated`）
     pub updated: bool,
+    /// 自动回退后的恢复进程（`--rolledback`）
+    pub rolled_back: bool,
 }
 
 // ======================== 配色 ========================
@@ -754,7 +758,10 @@ enum UpdateEvent {
     },
     DownloadFailed(String),
     InstallFailed(String),
+    /// 新版本已替换并启动（旧进程隐藏窗口，进入监管阶段）
     InstallReady,
+    /// 新版本已通过监管确认（旧进程可以退出）
+    HandoffDone,
 }
 
 enum WorkerJob {
@@ -813,6 +820,8 @@ struct App {
     update: UpdateUi,
     update_events: Arc<Mutex<Vec<UpdateEvent>>>,
     autostart: bool,
+    /// 已把控制权交接给新版本、正在监管（隐藏旧窗口，不再刷新托盘与气泡）
+    handoff: bool,
 }
 
 
@@ -1019,7 +1028,39 @@ fn unix_now() -> u64 {
 }
 
 fn update_state_file() -> PathBuf {
-    runtime_base_dir().join("update_last_check.txt")
+    crate::state_dir().join("update_last_check.txt")
+}
+
+/// 单实例互斥体句柄（进程级；自动更新交接新版本前会主动释放）
+static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+/// 释放单实例互斥体（返回原句柄值，0 表示未持有）
+fn take_instance_mutex() -> isize {
+    let h = INSTANCE_MUTEX.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            CloseHandle(h as isize);
+        }
+    }
+    h
+}
+
+/// 更新失败时重新占住单实例互斥体
+fn restore_instance_mutex() {
+    if INSTANCE_MUTEX.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    unsafe {
+        let name = to_wide("Local\\RallyTune_SingleInstance");
+        let h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+        if !h.is_null() {
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h as isize);
+            } else {
+                INSTANCE_MUTEX.store(h as isize, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 fn push_update_event(events: &Arc<Mutex<Vec<UpdateEvent>>>, ev: UpdateEvent, hwnd_val: isize) {
@@ -1115,6 +1156,7 @@ impl App {
             update: UpdateUi::Idle,
             update_events: Arc::new(Mutex::new(Vec::new())),
             autostart: autostart_query(),
+            handoff: false,
         }
     }
 
@@ -1451,6 +1493,16 @@ impl App {
                 self.maybe_auto_check();
             }
             TIMER_AUTO_UPDATE => self.maybe_auto_check(),
+            TIMER_HEALTH => {
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_HEALTH);
+                }
+                // 启动自检通过：清理待确认标记与旧版本文件
+                if let Ok(cur) = std::env::current_exe() {
+                    let state = crate::state_dir();
+                    updater::confirm_healthy(&updater::pending_file(&state), &cur);
+                }
+            }
             _ => {}
         }
     }
@@ -1620,7 +1672,7 @@ impl App {
     fn on_destroy(&mut self) {
         self.remove_tray();
         unsafe {
-            for id in [TIMER_MANUAL, TIMER_MONITOR, TIMER_BOOT, TIMER_AUTO_UPDATE] {
+            for id in [TIMER_MANUAL, TIMER_MONITOR, TIMER_BOOT, TIMER_AUTO_UPDATE, TIMER_HEALTH] {
                 KillTimer(self.hwnd, id);
             }
         }
@@ -1708,6 +1760,9 @@ impl App {
     }
 
     fn on_monitor_tick(&mut self) {
+        if self.handoff {
+            return;
+        }
         let m = self.sampler.sample();
         let changed = m.running != self.metrics.running || m.proc_count != self.metrics.proc_count;
         self.metrics = m;
@@ -1728,7 +1783,7 @@ impl App {
 
     /// 窗口隐藏在托盘时，用气泡提醒新的优化建议（10 分钟内最多一次）
     fn maybe_alert(&mut self) {
-        if !self.hidden || self.modal.is_some() {
+        if self.handoff || !self.hidden || self.modal.is_some() {
             return;
         }
         let first = match self.advice.iter().find(|a| a.actionable()) {
@@ -1893,10 +1948,36 @@ impl App {
             });
             match res {
                 Err(e) => push_update_event(&events, UpdateEvent::DownloadFailed(e), hwnd_val),
-                Ok(path) => match updater::apply_update(&path) {
-                    Ok(()) => push_update_event(&events, UpdateEvent::InstallReady, hwnd_val),
-                    Err(e) => push_update_event(&events, UpdateEvent::InstallFailed(e), hwnd_val),
-                },
+                Ok(path) => {
+                    let state_dir = crate::state_dir();
+                    let mut released = 0isize;
+                    let res = updater::apply_update(&path, &info.version, &state_dir, &mut || {
+                        // 替换完成、启动新版本前：释放单实例互斥体，让新版本立即接管
+                        released = take_instance_mutex();
+                    });
+                    match res {
+                        Ok(mut handoff) => {
+                            // 文件已替换、新版本已启动：通知界面隐藏旧窗口，然后监管新版本启动自检
+                            push_update_event(&events, UpdateEvent::InstallReady, hwnd_val);
+                            match updater::supervise_update(&mut handoff, &state_dir) {
+                                updater::SuperviseOutcome::Healthy
+                                | updater::SuperviseOutcome::RolledBack(_) => {
+                                    push_update_event(&events, UpdateEvent::HandoffDone, hwnd_val);
+                                }
+                                updater::SuperviseOutcome::Failed(e) => {
+                                    push_update_event(&events, UpdateEvent::InstallFailed(e), hwnd_val);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if released != 0 {
+                                // 互斥体已释放但替换失败：重新占住单实例保护
+                                restore_instance_mutex();
+                            }
+                            push_update_event(&events, UpdateEvent::InstallFailed(e), hwnd_val);
+                        }
+                    }
+                }
             }
         });
     }
@@ -1999,7 +2080,24 @@ impl App {
                 });
             }
             UpdateEvent::InstallFailed(e) => {
+                self.handoff = false;
+                self.busy = false;
                 self.update = UpdateUi::Failed;
+                // 若曾因交接而隐藏窗口/移除托盘（回退或重启失败），恢复界面
+                if self.hidden {
+                    self.hidden = false;
+                    unsafe {
+                        ShowWindow(self.hwnd, SW_SHOWNORMAL);
+                        UpdateWindow(self.hwnd);
+                        SetForegroundWindow(self.hwnd);
+                    }
+                }
+                if !self.tray_added {
+                    self.tray_added = tray_add_icon(self.hwnd, self.tray_icon, &self.tray_tip_text());
+                    self.last_tray_tip = self.tray_tip_text();
+                }
+                self.status_msg = "安装更新失败".to_string();
+                self.status_kind = StatusKind::Err;
                 self.modal = Some(Modal::Info {
                     title: "安装更新失败".to_string(),
                     body: format!(
@@ -2009,7 +2107,19 @@ impl App {
                 });
             }
             UpdateEvent::InstallReady => {
-                // 新版本已启动，本进程立即退出
+                // 新版本已替换并启动：隐藏旧窗口并移除旧托盘图标，进入监管阶段（不立即退出）
+                self.handoff = true;
+                self.busy = true;
+                self.hidden = true;
+                self.status_msg = "正在切换到新版本并等待启动自检…".to_string();
+                self.status_kind = StatusKind::Info;
+                self.remove_tray();
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            UpdateEvent::HandoffDone => {
+                // 新版本已通过监管确认（或已自动回退并拉起恢复版本）：旧进程退出
                 self.exiting = true;
                 self.remove_tray();
                 std::process::exit(0);
@@ -4252,8 +4362,13 @@ fn silence_stdio() {
 
 pub fn run(opts: RunOptions) {
     silence_stdio();
-    // 清理上次自动更新遗留的 .old 备份
-    updater::cleanup_old_exe();
+    let state_dir = crate::state_dir();
+    let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("RallyTune.exe"));
+    // 状态文件迁移：旧版放在 exe 目录的 update_last_check.txt 移到用户状态目录
+    updater::migrate_legacy_state(&state_dir, &runtime_base_dir().join("update_last_check.txt"));
+    let pending_path = updater::pending_file(&state_dir);
+    // 清理更新遗留文件：存在待确认标记时保留 .old 供回退，否则一并清理
+    updater::cleanup_update_leftovers(&cur_exe, &pending_path);
     unsafe {
         // Per-monitor v2 DPI 感知，失败时退回系统级
         if SetProcessDpiAwarenessContext(-4isize) == 0 {
@@ -4264,7 +4379,6 @@ pub fn run(opts: RunOptions) {
     let class_name = to_wide("RallyTuneWindow");
     // 单实例保护：已有实例在运行时唤起它的主窗口；自动更新重启时等待旧实例释放互斥体
     let mutex_name = to_wide("Local\\RallyTune_SingleInstance");
-    let mut instance_mutex: *mut c_void = ptr::null_mut();
     let mut attempts = 0;
     loop {
         let h = unsafe { CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr()) };
@@ -4273,7 +4387,7 @@ pub fn run(opts: RunOptions) {
             break;
         }
         if err != ERROR_ALREADY_EXISTS {
-            instance_mutex = h;
+            INSTANCE_MUTEX.store(h as isize, Ordering::SeqCst);
             break;
         }
         unsafe {
@@ -4293,6 +4407,21 @@ pub fn run(opts: RunOptions) {
             break;
         }
         thread::sleep(Duration::from_millis(100));
+    }
+
+    // 启动健康检查：若上次更新拉起的版本未能通过自检，先把程序文件回退到上一版本并重启恢复版本
+    let startup_action =
+        updater::begin_startup_health(&cur_exe, &pending_path, updater::CURRENT_VERSION);
+    let mut startup_spawn_error: Option<String> = None;
+    if let updater::StartupAction::RolledBack { .. } = &startup_action {
+        match updater::spawn_updated(&cur_exe, true) {
+            Ok(()) => {
+                // 释放互斥体并退出当前（失败的新版本）进程，由恢复版本接管
+                take_instance_mutex();
+                std::process::exit(0);
+            }
+            Err(e) => startup_spawn_error = Some(e),
+        }
     }
 
     let scale = compute_scale();
@@ -4386,6 +4515,65 @@ pub fn run(opts: RunOptions) {
     }
     app.refresh();
     app.init_runtime(opts);
+    // ---- 更新启动自检 / 自动回退提示 ----
+    if matches!(startup_action, updater::StartupAction::Confirming) {
+        // 新版本首次启动：运行满 12 秒才确认健康
+        unsafe {
+            SetTimer(hwnd, TIMER_HEALTH, updater::HEALTH_CONFIRM_MS, None);
+        }
+    }
+    // Info 弹窗逐行绘制（不自动换行），这里按卡片宽度预先折行
+    let wrap_info = |text: &str| -> String { wrap_units(text, 76).join("\n") };
+    if opts.rolled_back {
+        let note = updater::take_rollback_note(&state_dir);
+        let body = match note {
+            Some(n) => format!(
+                "{}\n\n{}\n{}\nhttps://github.com/sainabob/RallyTune/releases",
+                wrap_info(&format!(
+                    "新版本 v{} 未能通过启动自检：{}。",
+                    n.failed_version, n.reason
+                )),
+                wrap_info(&format!(
+                    "已自动回退到 v{}，可以继续正常使用。",
+                    n.restored_version
+                )),
+                wrap_info("建议等待后续修复版本发布后再升级，也可以前往 GitHub Releases 手动下载：")
+            ),
+            None => wrap_info(
+                "新版本未能通过启动自检，已自动回退到上一版本，可以继续正常使用。",
+            ),
+        };
+        app.modal = Some(Modal::Info {
+            title: "已自动回退到上一版本".to_string(),
+            body,
+        });
+        app.status_msg = "已自动回退到上一版本：新版本未能通过启动自检".to_string();
+        app.status_kind = StatusKind::Warn;
+    }
+    if let updater::StartupAction::RollbackFailed(e) = &startup_action {
+        app.modal = Some(Modal::Info {
+            title: "自动回退失败".to_string(),
+            body: format!(
+                "{}\n\n{}\nhttps://github.com/sainabob/RallyTune/releases",
+                wrap_info(&format!("自动回退未完成：{}", e)),
+                wrap_info("请前往 GitHub Releases 手动下载并替换程序文件：")
+            ),
+        });
+        app.status_msg = "新版本启动异常，自动回退失败".to_string();
+        app.status_kind = StatusKind::Err;
+    }
+    if let Some(e) = &startup_spawn_error {
+        app.modal = Some(Modal::Info {
+            title: "重启恢复版本失败".to_string(),
+            body: format!(
+                "{}\n\n{}",
+                wrap_info(&format!("程序文件已回退到上一版本，但自动启动失败：{}", e)),
+                wrap_info("请手动运行 RallyTune.exe。")
+            ),
+        });
+        app.status_msg = "恢复版本启动失败，请手动重新打开 RallyTune".to_string();
+        app.status_kind = StatusKind::Err;
+    }
     if opts.start_hidden && app.tray_added {
         // 以 --tray 启动：不显示窗口，只在托盘后台运行
         app.hidden = true;
@@ -4412,9 +4600,5 @@ pub fn run(opts: RunOptions) {
     }
     app.fonts.destroy();
     drop(app);
-    if !instance_mutex.is_null() {
-        unsafe {
-            CloseHandle(instance_mutex as isize);
-        }
-    }
+    take_instance_mutex();
 }
