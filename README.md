@@ -1,5 +1,9 @@
 # RallyTune
 
+<p align="center">
+  <img src="assets/icon.png" width="128" alt="RallyTune 应用图标">
+</p>
+
 > 剪辑配置调优工具 —— 一键优化剪映专业版配置，自动备份、随时回滚、原生图形界面。
 
 - **产品名称**：RallyTune
@@ -24,11 +28,36 @@
 - **运行日志**：每次优化/回滚都会在 `logs/` 生成一份记录（改动项、校验结果、备份路径、重启结果）
 - **命令行模式**：带参数时以 CLI 运行，支持 `--list` / `--dry-run` / `--rollback` / `--force` 等
 
+## 应用图标
+
+<p>
+  <img src="assets/icon.png" width="96" alt="RallyTune 图标">
+</p>
+
+图标取名 **「播放环 / Play Ring」**：深靛蓝→紫罗兰渐变的圆角瓦片为底，中央是白色圆角播放三角，外圈是一道白环，右侧约四分之一圈由青色过渡到青柠色——既是视频剪辑的“播放”，也是性能仪表盘上的“高转速区间”，对应 Rally（速度）与 Tune（调校）。
+
+- 针对小尺寸优化过：16×16 与 20×20 仍能看清“圆环 + 播放”轮廓和绿色提速段
+- 纯 PIL 脚本绘制（`tools/make_icon.py`），几何计算生成圆角与弧段，无外部素材、无第三方依赖
+- 已嵌入 `RallyTune.exe` 资源（图标 ID `101`，9 个尺寸：16/20/24/32/40/48/64/128/256），用于资源管理器、任务栏、窗口标题栏；界面顶部品牌区也使用同一图标
+- 仓库内文件：`assets/icon.ico`（多尺寸）、`assets/icon.png`（512px）、`assets/icon-1024.png`（1024px 母版）
+
+重新生成或换配色/换方案：
+
+```bash
+python tools/make_icon.py preview   # 生成 4 个候选方案对比图到 tools/preview/candidates.png
+python tools/make_icon.py export    # 默认导出“播放环”到 assets/icon.ico
+python tools/make_icon.py export gauge_seg   # 备选：速度表盘（指针对准高性能区）
+python tools/make_icon.py export bolt        # 备选：播放三角 + 闪电镂空
+python tools/make_icon.py export mono        # 备选：R 字母 + 速度弧
+```
+
+导出后执行 `cargo build --release` 即可把新图标写入 exe。
+
 ## 界面说明
 
 无参数运行 `RallyTune.exe`：
 
-1. **顶部品牌区**：产品名与版本信息
+1. **顶部品牌区**：应用图标、产品名与版本信息
 2. **状态卡片**：剪映运行状态（运行中 / 未运行 / 未安装）、进程数、剪映程序路径及识别来源、配置文件路径、预渲染缓存盘剩余空间
 3. **优化项列表**：每行包含复选框、名称、说明、配置键名、当前值 → 目标值（已达标显示绿色“已达标”），右上角可“全选 / 取消全选”
 4. **操作按钮**：`应用所选优化 (N)`、`回滚配置…`、`打开备份目录`、`查看日志`

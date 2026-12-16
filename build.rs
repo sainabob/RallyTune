@@ -127,6 +127,7 @@ fn compile_with_rc(rc: &Path, out_dir: &Path) -> bool {
 fn main() {
     println!("cargo:rerun-if-changed=resource.rc");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

@@ -6,6 +6,9 @@
 /backups/
 /logs/
 
+# 图标生成过程的预览图（可随时用 tools/make_icon.py preview 重新生成）
+/tools/preview/
+
 # 二进制文件由 GitHub Actions 构建发布，不提交到仓库
 *.exe
 *.pdb

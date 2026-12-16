@@ -188,6 +188,25 @@ extern "system" {
     fn PostMessageW(h_wnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
     fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
+    fn LoadImageW(
+        h_inst: HINSTANCE,
+        name: *const u16,
+        type_: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> HICON;
+    fn DrawIconEx(
+        hdc: HDC,
+        x_left: i32,
+        y_top: i32,
+        h_icon: HICON,
+        cx_width: i32,
+        cy_width: i32,
+        istep_if_ani_cur: u32,
+        hbr_flicker_free_draw: HBRUSH,
+        di_flags: u32,
+    ) -> i32;
     fn SetCursor(h_cursor: HCURSOR) -> HCURSOR;
     fn BeginPaint(h_wnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(h_wnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
@@ -560,6 +579,7 @@ struct App {
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
     hover: Hit,
+    logo_icon: HICON,
     tracking: bool,
     busy: bool,
     modal: Option<Modal>,
@@ -584,6 +604,17 @@ impl App {
         cursor_arrow: HCURSOR,
         cursor_hand: HCURSOR,
     ) -> App {
+        // 头部品牌区使用 exe 内嵌的应用图标（资源 ID 101），按 DPI 取合适尺寸
+        let logo_px = (46.0 * scale).round() as i32;
+        let logo_icon = unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let h = LoadImageW(hinst, 101 as *const u16, 1 /* IMAGE_ICON */, logo_px, logo_px, 0x8000 /* LR_SHARED */);
+            if h.is_null() {
+                LoadIconW(hinst, 101 as *const u16)
+            } else {
+                h
+            }
+        };
         App {
             hwnd,
             scale,
@@ -591,6 +622,7 @@ impl App {
             cursor_arrow,
             cursor_hand,
             hover: Hit::None,
+            logo_icon,
             tracking: false,
             busy: false,
             modal: None,
@@ -1244,15 +1276,30 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
     // ---------- 头部 ----------
     fill_rect(hdc, layout.header, C_HEADER);
     fill_rect(hdc, R::new(0, app.i(85.0), cw, app.i(3.0)), C_ACCENT);
-    fill_round(hdc, layout.logo, app.i(10.0), C_ACCENT, None);
-    draw_text(
-        hdc,
-        "R",
-        layout.logo.to_rect(),
-        app.fonts.brand,
-        C_WHITE,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    if !app.logo_icon.is_null() {
+        // 46x46 逻辑尺寸，位于标题左侧，与右侧文字基线对齐
+        DrawIconEx(
+            hdc,
+            app.i(23.0),
+            app.i(20.0),
+            app.logo_icon,
+            app.i(46.0),
+            app.i(46.0),
+            0,
+            ptr::null_mut(),
+            0x0003, // DI_NORMAL
+        );
+    } else {
+        fill_round(hdc, layout.logo, app.i(10.0), C_ACCENT, None);
+        draw_text(
+            hdc,
+            "R",
+            layout.logo.to_rect(),
+            app.fonts.brand,
+            C_WHITE,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
     draw_text(
         hdc,
         "RallyTune",
@@ -2226,7 +2273,13 @@ pub fn run() {
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let cursor = unsafe { LoadCursorW(ptr::null_mut(), 32512 as *const u16) };
     let hand = unsafe { LoadCursorW(ptr::null_mut(), 32649 as *const u16) };
-    let icon = unsafe { LoadIconW(ptr::null_mut(), 32512 as *const u16) };
+    // 优先使用 exe 内嵌的应用图标（资源 ID 101），失败时退回系统默认图标
+    let app_icon = unsafe { LoadIconW(hinstance, 101 as *const u16) };
+    let icon = if app_icon.is_null() {
+        unsafe { LoadIconW(ptr::null_mut(), 32512 as *const u16) }
+    } else {
+        app_icon
+    };
 
     let wc = WNDCLASSEXW {
         cb_size: size_of::<WNDCLASSEXW>() as u32,
@@ -2301,6 +2354,10 @@ pub fn run() {
         }
     }
 
+    if !app.logo_icon.is_null() {
+        // LR_SHARED 由系统托管，这里仅清空句柄；非共享场景无需手动 DestroyIcon
+        app.logo_icon = ptr::null_mut();
+    }
     app.fonts.destroy();
     drop(app);
 }

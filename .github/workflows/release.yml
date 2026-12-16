@@ -61,6 +61,7 @@ jobs:
           Copy-Item target/release/RallyTune.exe dist/RallyTune.exe
           Copy-Item README.md dist/README.md
           Copy-Item LICENSE dist/LICENSE
+          Copy-Item -Recurse assets dist/assets
           Compress-Archive -Path dist/* -DestinationPath "$name.zip" -Force
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
