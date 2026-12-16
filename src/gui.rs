@@ -142,6 +142,8 @@ const VK_ESCAPE: usize = 0x1B;
 #[allow(non_snake_case)]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
     fn CreateFileW(
         lp_file_name: *const u16,
         dw_desired_access: u32,
@@ -212,7 +214,6 @@ extern "system" {
     fn EndPaint(h_wnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
     fn InvalidateRect(h_wnd: HWND, lp_rect: *const RECT, b_erase: i32) -> i32;
     fn GetClientRect(h_wnd: HWND, lp_rect: *mut RECT) -> i32;
-    fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     fn DrawTextW(
         hdc: HDC,
         lpch_text: *const u16,
@@ -264,20 +265,9 @@ extern "system" {
     ) -> HFONT;
     fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     fn DeleteObject(ho: HGDIOBJ) -> i32;
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
     fn CreatePen(i_style: i32, c_width: i32, color: u32) -> HPEN;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
-    fn RoundRect(
-        hdc: HDC,
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-        width: i32,
-        height: i32,
-    ) -> i32;
-    fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
     fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
@@ -295,6 +285,50 @@ extern "system" {
     ) -> i32;
     fn DeleteDC(hdc: HDC) -> i32;
     fn GetTextExtentPoint32W(hdc: HDC, lp_string: *const u16, c: i32, lp_size: *mut SIZE) -> i32;
+    fn GetDIBits(
+        hdc: HDC,
+        hbm: HBITMAP,
+        start: u32,
+        c_lines: u32,
+        bits: *mut c_void,
+        bmi: *const c_void,
+        usage: u32,
+    ) -> i32;
+    fn SetDIBitsToDevice(
+        hdc: HDC,
+        x_dest: i32,
+        y_dest: i32,
+        w: i32,
+        h: i32,
+        x_src: i32,
+        y_src: i32,
+        y_start: i32,
+        c_lines: u32,
+        bits: *const c_void,
+        bmi: *const c_void,
+        color_use: u32,
+    ) -> i32;
+}
+
+type DwmSetWindowAttributeFn =
+    unsafe extern "system" fn(hwnd: HWND, attr: u32, pv: *const c_void, size: u32) -> i32;
+
+/// 动态加载 dwmapi.dll（mingw 工具链未自带 dwmapi 导入库），失败时静默忽略
+fn dwm_set_attr(hwnd: HWND, attr: u32, pv: *const c_void, size: u32) -> i32 {
+    unsafe {
+        let lib_name = to_wide("dwmapi.dll");
+        let lib = LoadLibraryW(lib_name.as_ptr());
+        if lib.is_null() {
+            return -1;
+        }
+        // GetProcAddress 接收窄字符名称
+        let sym = GetProcAddress(lib, b"DwmSetWindowAttribute\0".as_ptr());
+        if sym.is_null() {
+            return -1;
+        }
+        let f: DwmSetWindowAttributeFn = std::mem::transmute(sym);
+        f(hwnd, attr, pv, size)
+    }
 }
 
 #[link(name = "shell32")]
@@ -316,37 +350,29 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 
-const C_ACCENT: u32 = rgb(37, 99, 235);
-const C_ACCENT_DARK: u32 = rgb(29, 78, 216);
-const C_ACCENT_DISABLED: u32 = rgb(147, 197, 253);
-const C_ACCENT_SOFT_BG: u32 = rgb(239, 246, 255);
-const C_ACCENT_SOFT_BORDER: u32 = rgb(191, 219, 254);
-const C_HEADER: u32 = rgb(15, 23, 42);
-const C_HEADER_SUB: u32 = rgb(148, 163, 184);
-const C_BG: u32 = rgb(241, 245, 249);
-const C_CARD: u32 = rgb(255, 255, 255);
-const C_BORDER: u32 = rgb(226, 232, 240);
-const C_BORDER_HOVER: u32 = rgb(148, 163, 184);
-const C_BTN_BORDER: u32 = rgb(203, 213, 225);
-const C_TEXT: u32 = rgb(15, 23, 42);
-const C_TEXT2: u32 = rgb(71, 85, 105);
-const C_MUTED: u32 = rgb(148, 163, 184);
-const C_GREEN: u32 = rgb(5, 150, 105);
-const C_AMBER: u32 = rgb(180, 83, 9);
-const C_AMBER_BORDER: u32 = rgb(253, 230, 138);
-const C_AMBER_SOFT: u32 = rgb(255, 247, 237);
-const C_RED: u32 = rgb(220, 38, 38);
-const C_RED_DARK: u32 = rgb(185, 28, 28);
-const C_RED_BG: u32 = rgb(254, 242, 242);
-const C_RED_BORDER: u32 = rgb(252, 165, 165);
-const C_SOFT_BG: u32 = rgb(248, 250, 252);
+// 深色玻璃 + 青蓝渐变（参考剪映专业版：深色底、背景光晕、圆角玻璃卡片）
 const C_WHITE: u32 = rgb(255, 255, 255);
+const C_TEXT: u32 = rgb(243, 245, 249);
+const C_TEXT2: u32 = rgb(168, 176, 194);
+const C_MUTED: u32 = rgb(112, 120, 140);
+const C_ACCENT: u32 = rgb(88, 172, 255);
+const C_ACCENT_SOFT: u32 = rgb(103, 232, 249);
+const C_GRAD_TOP: u32 = rgb(84, 140, 255);
+const C_GRAD_BOT: u32 = rgb(34, 200, 238);
+const C_GREEN: u32 = rgb(52, 211, 153);
+const C_AMBER: u32 = rgb(251, 191, 36);
+const C_RED: u32 = rgb(248, 113, 113);
 
 // ======================== 布局 ========================
 
-const LOGICAL_W: f32 = 840.0;
-const LOGICAL_H: f32 = 800.0;
+const LOGICAL_W: f32 = 920.0;
+const LOGICAL_H: f32 = 846.0;
 const MAX_BACKUP_ROWS: usize = 6;
+const PAD_X: f32 = 32.0;
+const CARD_RAD: f32 = 16.0;
+const ROW_H: f32 = 46.0;
+const ROW_STEP: f32 = 50.0;
+const LIST_TOP: f32 = 258.0;
 
 #[derive(Clone, Copy, Default, Debug)]
 struct R {
@@ -382,14 +408,6 @@ impl R {
             bottom: self.b,
         }
     }
-    fn offset(&self, dx: i32, dy: i32) -> R {
-        R {
-            l: self.l + dx,
-            t: self.t + dy,
-            r: self.r + dx,
-            b: self.b + dy,
-        }
-    }
 }
 
 struct Layout {
@@ -399,6 +417,7 @@ struct Layout {
     disk_pill: R,
     section: R,
     select_all: R,
+    list_card: R,
     items: Vec<R>,
     primary: R,
     rollback_btn: R,
@@ -409,35 +428,41 @@ struct Layout {
 
 fn compute_layout(scale: f32, item_count: usize) -> Layout {
     let i = |v: f32| -> i32 { (v * scale).round() as i32 };
+    let content_w = LOGICAL_W - PAD_X * 2.0; // 856
+    let list_pad = 6.0;
+    let list_h = list_pad * 2.0 + item_count as f32 * ROW_STEP;
     let mut items = Vec::with_capacity(item_count);
     for idx in 0..item_count {
         items.push(R::new(
-            i(24.0),
-            i(246.0 + idx as f32 * 52.0),
-            i(792.0),
-            i(46.0),
+            i(PAD_X + list_pad),
+            i(LIST_TOP + list_pad + idx as f32 * ROW_STEP),
+            i(content_w - list_pad * 2.0),
+            i(ROW_H),
         ));
     }
+    let foot_y = LIST_TOP + list_h + 22.0;
+    let sx = PAD_X + 232.0 + 10.0;
     Layout {
-        header: R::new(0, 0, i(LOGICAL_W), i(88.0)),
-        logo: R::new(i(24.0), i(22.0), i(44.0), i(44.0)),
-        status_card: R::new(i(24.0), i(104.0), i(792.0), i(92.0)),
-        disk_pill: R::new(i(816.0 - 286.0), i(116.0), i(276.0), i(24.0)),
-        section: R::new(i(24.0), i(204.0), i(792.0), i(32.0)),
-        select_all: R::new(i(840.0 - 24.0 - 92.0), i(206.0), i(92.0), i(28.0)),
+        header: R::new(0, 0, i(LOGICAL_W), i(92.0)),
+        logo: R::new(i(PAD_X), i(28.0), i(46.0), i(46.0)),
+        status_card: R::new(i(PAD_X), i(100.0), i(content_w), i(104.0)),
+        disk_pill: R::new(i(PAD_X + content_w - 300.0), i(116.0), i(272.0), i(72.0)),
+        section: R::new(i(PAD_X), i(218.0), i(content_w), i(32.0)),
+        select_all: R::new(i(PAD_X + content_w - 96.0), i(217.0), i(96.0), i(30.0)),
+        list_card: R::new(i(PAD_X), i(LIST_TOP), i(content_w), i(list_h)),
         items,
-        primary: R::new(i(24.0), i(724.0), i(176.0), i(42.0)),
-        rollback_btn: R::new(i(212.0), i(724.0), i(112.0), i(42.0)),
-        backups_btn: R::new(i(336.0), i(724.0), i(124.0), i(42.0)),
-        logs_btn: R::new(i(472.0), i(724.0), i(96.0), i(42.0)),
-        status_line: R::new(i(28.0), i(774.0), i(784.0), i(22.0)),
+        primary: R::new(i(PAD_X), i(foot_y), i(232.0), i(46.0)),
+        rollback_btn: R::new(i(sx), i(foot_y + 1.0), i(118.0), i(44.0)),
+        backups_btn: R::new(i(sx + 128.0), i(foot_y + 1.0), i(140.0), i(44.0)),
+        logs_btn: R::new(i(sx + 128.0 + 150.0), i(foot_y + 1.0), i(112.0), i(44.0)),
+        status_line: R::new(i(PAD_X), i(foot_y + 60.0), i(content_w), i(24.0)),
     }
 }
 
 struct Fonts {
     brand: HFONT,
-    title: HFONT,
-    sub: HFONT,
+    brand_sub: HFONT,
+    chip: HFONT,
     section: HFONT,
     item: HFONT,
     desc: HFONT,
@@ -446,6 +471,8 @@ struct Fonts {
     val_bold: HFONT,
     btn: HFONT,
     small: HFONT,
+    tiny: HFONT,
+    disk_num: HFONT,
     modal_title: HFONT,
     modal_body: HFONT,
 }
@@ -476,18 +503,20 @@ fn make_font(pt: f32, weight: i32, scale: f32) -> HFONT {
 impl Fonts {
     fn new(scale: f32) -> Fonts {
         Fonts {
-            brand: make_font(16.0, 700, scale),
-            title: make_font(18.0, 700, scale),
-            sub: make_font(9.0, 400, scale),
-            section: make_font(12.0, 700, scale),
+            brand: make_font(18.5, 700, scale),
+            brand_sub: make_font(8.5, 400, scale),
+            chip: make_font(9.0, 600, scale),
+            section: make_font(12.5, 700, scale),
             item: make_font(10.0, 600, scale),
             desc: make_font(8.5, 400, scale),
-            key: make_font(8.0, 400, scale),
-            val: make_font(9.0, 400, scale),
-            val_bold: make_font(9.0, 700, scale),
+            key: make_font(7.5, 400, scale),
+            val: make_font(8.5, 400, scale),
+            val_bold: make_font(8.5, 700, scale),
             btn: make_font(10.0, 600, scale),
             small: make_font(8.5, 400, scale),
-            modal_title: make_font(12.5, 700, scale),
+            tiny: make_font(7.5, 400, scale),
+            disk_num: make_font(13.0, 700, scale),
+            modal_title: make_font(13.0, 700, scale),
             modal_body: make_font(9.5, 400, scale),
         }
     }
@@ -496,8 +525,8 @@ impl Fonts {
         unsafe {
             for f in [
                 self.brand,
-                self.title,
-                self.sub,
+                self.brand_sub,
+                self.chip,
                 self.section,
                 self.item,
                 self.desc,
@@ -506,6 +535,8 @@ impl Fonts {
                 self.val_bold,
                 self.btn,
                 self.small,
+                self.tiny,
+                self.disk_num,
                 self.modal_title,
                 self.modal_body,
             ] {
@@ -580,6 +611,9 @@ struct App {
     cursor_hand: HCURSOR,
     hover: Hit,
     logo_icon: HICON,
+    bg: Vec<u32>,
+    bg_w: i32,
+    bg_h: i32,
     tracking: bool,
     busy: bool,
     modal: Option<Modal>,
@@ -615,6 +649,18 @@ impl App {
                 h
             }
         };
+        let (bg_w, bg_h, bg) = unsafe {
+            let mut cr = RECT::default();
+            GetClientRect(hwnd, &mut cr);
+            let w = cr.right - cr.left;
+            let h = cr.bottom - cr.top;
+            let bg = if w > 0 && h > 0 {
+                build_background(w, h)
+            } else {
+                Vec::new()
+            };
+            (w, h, bg)
+        };
         App {
             hwnd,
             scale,
@@ -623,6 +669,9 @@ impl App {
             cursor_hand,
             hover: Hit::None,
             logo_icon,
+            bg,
+            bg_w,
+            bg_h,
             tracking: false,
             busy: false,
             modal: None,
@@ -1181,42 +1230,309 @@ fn run_rollback_job(path: PathBuf) -> WorkerResult {
     }
 }
 
-// ======================== GDI 绘制辅助 ========================
+// ======================== 软件画布：渐变 / 圆角 / 阴影 ========================
 
-unsafe fn fill_rect(hdc: HDC, r: R, color: u32) {
-    let brush = CreateSolidBrush(color);
-    let rc = r.to_rect();
-    FillRect(hdc, &rc, brush);
-    DeleteObject(brush);
+#[inline]
+fn chan(c: u32, shift: u32) -> f32 {
+    ((c >> shift) & 0xFF) as f32
 }
 
-unsafe fn fill_round(hdc: HDC, r: R, radius: i32, fill: u32, border: Option<(u32, i32)>) {
-    let brush = CreateSolidBrush(fill);
-    let pen = match border {
-        Some((c, w)) => CreatePen(PS_SOLID, w.max(1), c),
-        None => CreatePen(PS_SOLID, 1, fill),
+#[inline]
+fn pack3(r: f32, g: f32, b: f32) -> u32 {
+    let r = r.round().clamp(0.0, 255.0) as u32;
+    let g = g.round().clamp(0.0, 255.0) as u32;
+    let b = b.round().clamp(0.0, 255.0) as u32;
+    r | (g << 8) | (b << 16)
+}
+
+#[inline]
+fn blend_over(dst: u32, sr: f32, sg: f32, sb: f32, a: f32) -> u32 {
+    if a <= 0.0 {
+        return dst;
+    }
+    let a = a.min(1.0);
+    let ia = 1.0 - a;
+    pack3(
+        chan(dst, 0) * ia + sr * a,
+        chan(dst, 8) * ia + sg * a,
+        chan(dst, 16) * ia + sb * a,
+    )
+}
+
+#[inline]
+fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
+    pack3(
+        chan(a, 0) + (chan(b, 0) - chan(a, 0)) * t,
+        chan(a, 8) + (chan(b, 8) - chan(a, 8)) * t,
+        chan(a, 16) + (chan(b, 16) - chan(a, 16)) * t,
+    )
+}
+
+/// 圆角矩形有向距离场（像素中心坐标），负值在内部
+#[inline]
+fn round_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, rad: f32) -> f32 {
+    let dx = (px - cx).abs() - (hw - rad);
+    let dy = (py - cy).abs() - (hh - rad);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - rad
+}
+
+/// 剪映式深色背景：纵向深蓝黑渐变 + 多层彩色光晕 + 轻微暗角 + 抖动去色带
+fn build_background(w: i32, ch: i32) -> Vec<u32> {
+    let mut buf = vec![0u32; (w as usize) * (ch as usize)];
+    let fw = w.max(1) as f32;
+    let fh = ch.max(1) as f32;
+    let glow = |u: f32, v: f32, cx: f32, cy: f32, sx: f32, sy: f32, s: f32| -> f32 {
+        let dx = (u - cx) / sx;
+        let dy = (v - cy) / sy;
+        s * (-(dx * dx + dy * dy)).exp()
     };
-    let old_brush = SelectObject(hdc, brush);
-    let old_pen = SelectObject(hdc, pen);
-    let d = (radius * 2).max(1);
-    RoundRect(hdc, r.l, r.t, r.r, r.b, d, d);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    for y in 0..ch {
+        let v = y as f32 / fh;
+        for x in 0..w {
+            let u = x as f32 / fw;
+            // 基础纵向渐变：顶部 #0E1018 → 底部 #090B11
+            let mut r = 14.0 - 5.0 * v;
+            let mut g = 16.0 - 5.0 * v;
+            let mut b = 24.0 - 7.0 * v;
+
+            // 左上紫光
+            let g1 = glow(u, v, 0.05, -0.04, 0.46, 0.50, 0.60);
+            r += 104.0 * g1;
+            g += 86.0 * g1;
+            b += 236.0 * g1;
+            // 右下青光
+            let g2 = glow(u, v, 0.97, 0.94, 0.42, 0.44, 0.55);
+            r += 20.0 * g2;
+            g += 176.0 * g2;
+            b += 222.0 * g2;
+            // 右上品红光
+            let g3 = glow(u, v, 0.76, 0.06, 0.28, 0.30, 0.16);
+            r += 170.0 * g3;
+            g += 70.0 * g3;
+            b += 230.0 * g3;
+            // 底部深蓝环境光
+            let g4 = glow(u, v, 0.42, 1.08, 0.55, 0.30, 0.22);
+            r += 48.0 * g4;
+            g += 92.0 * g4;
+            b += 225.0 * g4;
+
+            // 暗角
+            let d2 = ((u - 0.5) / 0.62).powi(2) + ((v - 0.5) / 0.62).powi(2);
+            let vig = 1.0 - 0.16 * d2.min(1.2);
+
+            // 抖动噪声，避免渐变色带
+            let mut hsh = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+            hsh ^= hsh >> 13;
+            hsh = hsh.wrapping_mul(1_274_126_177);
+            hsh ^= hsh >> 16;
+            let n = ((hsh & 0xFF) as f32 / 255.0 - 0.5) * 1.5;
+
+            buf[(y * w + x) as usize] = pack3(r * vig + n, g * vig + n, b * vig + n);
+        }
+    }
+    buf
 }
 
-unsafe fn fill_ellipse(hdc: HDC, cx: i32, cy: i32, rx: i32, color: u32) {
-    let brush = CreateSolidBrush(color);
-    let pen = CreatePen(PS_SOLID, 1, color);
-    let old_brush = SelectObject(hdc, brush);
-    let old_pen = SelectObject(hdc, pen);
-    Ellipse(hdc, cx - rx, cy - rx, cx + rx, cy + rx);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(brush);
-    DeleteObject(pen);
+fn cv_rect(buf: &mut [u32], w: i32, h: i32, r: R, color: u32, alpha: f32) {
+    let x0 = r.l.max(0);
+    let y0 = r.t.max(0);
+    let x1 = r.r.min(w);
+    let y1 = r.b.min(h);
+    if x1 <= x0 || y1 <= y0 || alpha <= 0.0 {
+        return;
+    }
+    let (sr, sg, sb) = (chan(color, 0), chan(color, 8), chan(color, 16));
+    for y in y0..y1 {
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let idx = base + x as usize;
+            buf[idx] = blend_over(buf[idx], sr, sg, sb, alpha);
+        }
+    }
 }
+
+fn cv_round(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, color: u32, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let x0 = (r.l - 1).max(0);
+    let y0 = (r.t - 1).max(0);
+    let x1 = (r.r + 1).min(w);
+    let y1 = (r.b + 1).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hw = r.w() as f32 * 0.5;
+    let hh = r.h() as f32 * 0.5;
+    let cx = r.l as f32 + hw;
+    let cy = r.t as f32 + hh;
+    let rad = radius.clamp(0.0, hw.min(hh));
+    let (sr, sg, sb) = (chan(color, 0), chan(color, 8), chan(color, 16));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = round_sdf(px, py, cx, cy, hw, hh, rad);
+            let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
+            if cov > 0.0 {
+                let idx = base + x as usize;
+                buf[idx] = blend_over(buf[idx], sr, sg, sb, cov);
+            }
+        }
+    }
+}
+
+/// 竖向渐变圆角矩形（按钮、复选框）
+fn cv_grad(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, top: u32, bottom: u32, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let x0 = (r.l - 1).max(0);
+    let y0 = (r.t - 1).max(0);
+    let x1 = (r.r + 1).min(w);
+    let y1 = (r.b + 1).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hw = r.w() as f32 * 0.5;
+    let hh = r.h() as f32 * 0.5;
+    let cx = r.l as f32 + hw;
+    let cy = r.t as f32 + hh;
+    let rad = radius.clamp(0.0, hw.min(hh));
+    let rh = r.h().max(1) as f32;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let t = ((py - r.t as f32) / rh).clamp(0.0, 1.0);
+        let c = lerp_color(top, bottom, t);
+        let (sr, sg, sb) = (chan(c, 0), chan(c, 8), chan(c, 16));
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = round_sdf(px, py, cx, cy, hw, hh, rad);
+            let cov = (0.5 - d).clamp(0.0, 1.0) * alpha;
+            if cov > 0.0 {
+                let idx = base + x as usize;
+                buf[idx] = blend_over(buf[idx], sr, sg, sb, cov);
+            }
+        }
+    }
+}
+
+/// 圆角描边（向矩形内侧生长 width）
+fn cv_stroke(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, color: u32, alpha: f32, width: f32) {
+    if alpha <= 0.0 || width <= 0.0 {
+        return;
+    }
+    let x0 = (r.l - 1).max(0);
+    let y0 = (r.t - 1).max(0);
+    let x1 = (r.r + 1).min(w);
+    let y1 = (r.b + 1).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hw = r.w() as f32 * 0.5;
+    let hh = r.h() as f32 * 0.5;
+    let cx = r.l as f32 + hw;
+    let cy = r.t as f32 + hh;
+    let rad = radius.clamp(0.0, hw.min(hh));
+    let (sr, sg, sb) = (chan(color, 0), chan(color, 8), chan(color, 16));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = round_sdf(px, py, cx, cy, hw, hh, rad);
+            let sd = (d + width * 0.5).abs() - width * 0.5;
+            let cov = (0.5 - sd).clamp(0.0, 1.0) * alpha;
+            if cov > 0.0 {
+                let idx = base + x as usize;
+                buf[idx] = blend_over(buf[idx], sr, sg, sb, cov);
+            }
+        }
+    }
+}
+
+/// 彩色柔光（主按钮 / 复选框的外发光）
+fn cv_glow(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, blur: f32, color: u32, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let pad = blur * 2.0 + 1.0;
+    let x0 = ((r.l as f32 - pad).floor() as i32).max(0);
+    let y0 = ((r.t as f32 - pad).floor() as i32).max(0);
+    let x1 = ((r.r as f32 + pad).ceil() as i32).min(w);
+    let y1 = ((r.b as f32 + pad).ceil() as i32).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hw = r.w() as f32 * 0.5;
+    let hh = r.h() as f32 * 0.5;
+    let cx = r.l as f32 + hw;
+    let cy = r.t as f32 + hh;
+    let rad = radius.clamp(0.0, hw.min(hh));
+    let (sr, sg, sb) = (chan(color, 0), chan(color, 8), chan(color, 16));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = round_sdf(px, py, cx, cy, hw, hh, rad);
+            if d >= blur {
+                continue;
+            }
+            let t = ((blur - d) / blur).clamp(0.0, 1.0);
+            let cov = t * t * alpha;
+            if cov > 0.0 {
+                let idx = base + x as usize;
+                buf[idx] = blend_over(buf[idx], sr, sg, sb, cov);
+            }
+        }
+    }
+}
+
+/// 黑色柔和投影
+fn cv_shadow(buf: &mut [u32], w: i32, h: i32, r: R, radius: f32, blur: f32, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let pad = blur * 2.0 + 1.0;
+    let x0 = ((r.l as f32 - pad).floor() as i32).max(0);
+    let y0 = ((r.t as f32 - pad).floor() as i32).max(0);
+    let x1 = ((r.r as f32 + pad).ceil() as i32).min(w);
+    let y1 = ((r.b as f32 + pad).ceil() as i32).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hw = r.w() as f32 * 0.5;
+    let hh = r.h() as f32 * 0.5;
+    let cx = r.l as f32 + hw;
+    let cy = r.t as f32 + hh;
+    let rad = radius.clamp(0.0, hw.min(hh));
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let base = (y * w) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let d = round_sdf(px, py, cx, cy, hw, hh, rad);
+            if d >= blur {
+                continue;
+            }
+            let t = (blur - d) / blur;
+            let cov = t * t * (3.0 - 2.0 * t) * alpha;
+            if cov > 0.0 {
+                let idx = base + x as usize;
+                let dst = buf[idx];
+                let ia = 1.0 - cov.min(1.0);
+                buf[idx] = pack3(chan(dst, 0) * ia, chan(dst, 8) * ia, chan(dst, 16) * ia);
+            }
+        }
+    }
+}
+
+// ======================== GDI 文本 / 输出 ========================
 
 unsafe fn draw_text(hdc: HDC, text: &str, rc: RECT, font: HFONT, color: u32, flags: u32) {
     let old = SelectObject(hdc, font);
@@ -1241,7 +1557,92 @@ fn single_line(align: u32) -> u32 {
     align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
 }
 
-// ======================== 绘制：主界面 ========================
+fn header_status(app: &App) -> (u32, String) {
+    if app.exe_info.is_none() {
+        (C_RED, "未检测到剪映".to_string())
+    } else if !app.jianying.is_empty() {
+        (
+            C_AMBER,
+            format!("剪映运行中 · {} 个进程", app.jianying.len()),
+        )
+    } else {
+        (C_GREEN, "剪映未运行".to_string())
+    }
+}
+
+fn status_color(kind: StatusKind) -> u32 {
+    match kind {
+        StatusKind::Info => rgb(122, 172, 255),
+        StatusKind::Ok => C_GREEN,
+        StatusKind::Warn => C_AMBER,
+        StatusKind::Err => C_RED,
+    }
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_ppm: i32,
+    y_ppm: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+
+fn dib_header(w: i32, h: i32) -> BitmapInfoHeader {
+    BitmapInfoHeader {
+        size: 40,
+        width: w,
+        height: -h, // 自上而下
+        planes: 1,
+        bit_count: 32,
+        compression: 0,
+        size_image: 0,
+        x_ppm: 0,
+        y_ppm: 0,
+        clr_used: 0,
+        clr_important: 0,
+    }
+}
+
+unsafe fn blit_canvas(mem: HDC, buf: &[u32], w: i32, h: i32) {
+    let bmi = dib_header(w, h);
+    SetDIBitsToDevice(
+        mem,
+        0,
+        0,
+        w,
+        h,
+        0,
+        0,
+        0,
+        h as u32,
+        buf.as_ptr() as *const c_void,
+        &bmi as *const BitmapInfoHeader as *const c_void,
+        0,
+    );
+}
+
+/// 把内存 DC 的当前像素回读为 DIB 顺序（0x00RRGGBB，低字节为 B）
+unsafe fn read_canvas_from_dc(dc: HDC, bmp: HBITMAP, buf: &mut [u32], w: i32, h: i32) {
+    let bmi = dib_header(w, h);
+    GetDIBits(
+        dc,
+        bmp,
+        0,
+        h as u32,
+        buf.as_mut_ptr() as *mut c_void,
+        &bmi as *const BitmapInfoHeader as *const c_void,
+        0,
+    );
+}
+
+// ======================== 绘制：窗口 ========================
 
 fn paint_window(app: &App) {
     unsafe {
@@ -1258,7 +1659,7 @@ fn paint_window(app: &App) {
         let mem = CreateCompatibleDC(hdc);
         let bmp = CreateCompatibleBitmap(hdc, cw, ch);
         let old = SelectObject(mem, bmp);
-        paint_all(app, mem, cw, ch);
+        paint_all(app, mem, bmp, cw, ch);
         BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -1267,30 +1668,344 @@ fn paint_window(app: &App) {
     }
 }
 
-unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
-    let layout = compute_layout(app.scale, app.items.len());
+/// 交换 R/B 通道：画布内部 0x00BBGGRR（与 GDI COLORREF 一致） <-> DIB 的 0x00RRGGBB
+fn swap_rb(buf: &mut [u32]) {
+    for px in buf.iter_mut() {
+        *px = ((*px & 0xFF) << 16) | (*px & 0xFF00) | (*px >> 16);
+    }
+}
 
-    // 页面背景
-    fill_rect(hdc, R::new(0, 0, cw, ch), C_BG);
+unsafe fn paint_all(app: &App, hdc: HDC, bmp: HBITMAP, cw: i32, ch: i32) {
+    let mut buf: Vec<u32> = if app.bg_w == cw && app.bg_h == ch {
+        app.bg.clone()
+    } else {
+        build_background(cw, ch)
+    };
+    // 第 1 层：背景、玻璃卡片、按钮等
+    paint_canvas(app, hdc, &mut buf, cw, ch);
+    swap_rb(&mut buf);
+    blit_canvas(hdc, &buf, cw, ch);
+    // 第 2 层：主界面文字（把文字叠进画面）
+    paint_text(app, hdc, cw, ch);
+
+    // 第 3 层：若有模态框，回读“文字 + 界面”的画面，再叠加遮罩与弹窗
+    if let Some(modal) = &app.modal {
+        read_canvas_from_dc(hdc, bmp, &mut buf, cw, ch);
+        swap_rb(&mut buf);
+        paint_modal_canvas(app, hdc, &mut buf, cw, ch, modal);
+        swap_rb(&mut buf);
+        blit_canvas(hdc, &buf, cw, ch);
+        paint_modal_text(app, hdc, modal);
+    }
+}
+
+// ---------- 画布层：背景、卡片、按钮、模态框底座 ----------
+
+fn paint_canvas(app: &App, hdc: HDC, buf: &mut [u32], cw: i32, ch: i32) {
+    let s = app.scale;
+    let layout = compute_layout(s, app.items.len());
+    let i = |v: f32| -> i32 { app.i(v) };
+
+    // ---------- 头部：状态胶囊 ----------
+    let (dot_color, chip_label) = header_status(app);
+    let chip_tw = unsafe { measure_text(hdc, &chip_label, app.fonts.chip) };
+    let chip_w = i(14.0) + i(8.0) + i(8.0) + chip_tw + i(16.0);
+    let chip = R::new(layout.header.r - i(PAD_X) - chip_w, i(34.0), chip_w, i(34.0));
+    cv_round(buf, cw, ch, chip, s * 17.0, C_WHITE, 0.06);
+    cv_stroke(buf, cw, ch, chip, s * 17.0, C_WHITE, 0.11, s.max(1.0));
+    let dot = R::new(chip.l + i(14.0), chip.t + chip.h() / 2 - i(4.0), i(8.0), i(8.0));
+    cv_glow(buf, cw, ch, dot, s * 4.0, s * 9.0, dot_color, 0.55);
+    cv_round(buf, cw, ch, dot, s * 4.0, dot_color, 1.0);
+    let _ = dot_color;
+
+    // ---------- 状态卡片（玻璃） ----------
+    let sc = layout.status_card;
+    cv_shadow(buf, cw, ch, sc, s * CARD_RAD, s * 26.0, 0.34);
+    cv_round(buf, cw, ch, sc, s * CARD_RAD, C_WHITE, 0.05);
+    cv_stroke(buf, cw, ch, sc, s * CARD_RAD, C_WHITE, 0.10, s.max(1.0));
+
+    // 卡片内右侧：磁盘区块
+    let disk = layout.disk_pill;
+    let sep_x = disk.l - i(24.0);
+    cv_rect(
+        buf,
+        cw,
+        ch,
+        R::new(sep_x, sc.t + i(20.0), i(1.0), sc.h() - i(40.0)),
+        C_WHITE,
+        0.08,
+    );
+    let bar = R::new(disk.l, disk.t + i(46.0), disk.w(), i(6.0));
+    if let Some(d) = &app.disk {
+        cv_round(buf, cw, ch, bar, s * 3.0, C_WHITE, 0.10);
+        let ratio = if d.total_bytes > 0 {
+            (d.free_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if ratio > 0.0 {
+            let fw = (((bar.w() as f32) * ratio).round() as i32).clamp(i(8.0), bar.w());
+            let fill = R {
+                l: bar.l,
+                t: bar.t,
+                r: bar.l + fw,
+                b: bar.b,
+            };
+            cv_grad(buf, cw, ch, fill, s * 3.0, C_GRAD_TOP, C_GRAD_BOT, 1.0);
+        }
+    } else {
+        cv_round(buf, cw, ch, bar, s * 3.0, C_WHITE, 0.08);
+    }
+
+    // ---------- 分区右侧：全选 ----------
+    let sa = layout.select_all;
+    if app.hover == Hit::SelectAll && !app.busy {
+        cv_round(buf, cw, ch, sa, s * 9.0, C_WHITE, 0.08);
+        cv_stroke(buf, cw, ch, sa, s * 9.0, C_WHITE, 0.15, s.max(1.0));
+    }
+
+    // ---------- 优化项列表容器 ----------
+    let lc = layout.list_card;
+    cv_shadow(buf, cw, ch, lc, s * CARD_RAD, s * 24.0, 0.30);
+    cv_round(buf, cw, ch, lc, s * CARD_RAD, C_WHITE, 0.05);
+    cv_stroke(buf, cw, ch, lc, s * CARD_RAD, C_WHITE, 0.09, s.max(1.0));
+
+    for (idx, r) in layout.items.iter().enumerate() {
+        if idx < app.items.len() {
+            if idx > 0 {
+                let line = R {
+                    l: r.l + i(50.0),
+                    t: r.t - i(2.0),
+                    r: r.r - i(14.0),
+                    b: r.t - i(1.0),
+                };
+                cv_rect(buf, cw, ch, line, C_WHITE, 0.06);
+            }
+            paint_item_bg(app, hdc, buf, cw, ch, *r, idx);
+        }
+    }
+
+    // ---------- 底部按钮 ----------
+    let primary_disabled = app.busy || !app.config_exists;
+    let primary_hover = app.hover == Hit::Primary && !primary_disabled;
+    paint_primary_bg(app, buf, cw, ch, layout.primary, primary_hover, primary_disabled);
+    for (rect, hit, enabled) in [
+        (layout.rollback_btn, Hit::Rollback, !app.busy),
+        (layout.backups_btn, Hit::OpenBackups, !app.busy),
+        (layout.logs_btn, Hit::OpenLogs, !app.busy),
+    ] {
+        let hovered = app.hover == hit && enabled;
+        paint_ghost_bg(app, buf, cw, ch, rect, hovered, !enabled);
+    }
+
+    // ---------- 底部状态点 ----------
+    let sl = layout.status_line;
+    let st_color = status_color(app.status_kind);
+    let st_dot = R::new(
+        sl.l + i(3.0),
+        sl.t + sl.h() / 2 - i(3.0),
+        i(6.0),
+        i(6.0),
+    );
+    cv_glow(buf, cw, ch, st_dot, s * 3.0, s * 7.0, st_color, 0.45);
+    cv_round(buf, cw, ch, st_dot, s * 3.0, st_color, 1.0);
+
+}
+
+fn paint_item_bg(app: &App, hdc: HDC, buf: &mut [u32], cw: i32, ch: i32, r: R, idx: usize) {
+    let s = app.scale;
+    let item = &app.items[idx];
+    let checked = app.checked.get(idx).copied().unwrap_or(false);
+    let hovered = app.hover == Hit::Item(idx) && !app.busy;
+    let i = |v: f32| -> i32 { app.i(v) };
+
+    // 行高亮
+    if checked {
+        cv_round(
+            buf,
+            cw,
+            ch,
+            r,
+            s * 11.0,
+            C_GRAD_TOP,
+            if hovered { 0.20 } else { 0.14 },
+        );
+        cv_stroke(
+            buf,
+            cw,
+            ch,
+            r,
+            s * 11.0,
+            C_ACCENT,
+            if hovered { 0.55 } else { 0.30 },
+            s.max(1.0),
+        );
+    } else if hovered {
+        cv_round(buf, cw, ch, r, s * 11.0, C_WHITE, 0.055);
+        cv_stroke(buf, cw, ch, r, s * 11.0, C_WHITE, 0.10, s.max(1.0));
+    }
+
+    // 复选框
+    let size = i(20.0);
+    let cb = R::new(r.l + i(14.0), r.t + (r.h() - size) / 2, size, size);
+    if checked {
+        cv_glow(buf, cw, ch, cb, s * 6.0, s * 13.0, C_GRAD_BOT, 0.50);
+        cv_grad(buf, cw, ch, cb, s * 6.0, C_GRAD_TOP, C_GRAD_BOT, 1.0);
+        cv_stroke(buf, cw, ch, cb, s * 6.0, C_WHITE, 0.28, s.max(1.0));
+    } else {
+        cv_round(buf, cw, ch, cb, s * 6.0, C_WHITE, 0.06);
+        let (c, a) = if hovered {
+            (C_ACCENT, 0.85)
+        } else {
+            (C_WHITE, 0.26)
+        };
+        cv_stroke(buf, cw, ch, cb, s * 6.0, c, a, s * 1.3);
+    }
+
+    // “可选”胶囊底座
+    if item.optional {
+        let tx = r.l + i(48.0);
+        let tw = unsafe { measure_text(hdc, &item.title, app.fonts.item) };
+        let br = R::new(tx + tw + i(8.0), r.t + i(8.0), i(34.0), i(18.0));
+        cv_round(buf, cw, ch, br, s * 9.0, C_AMBER, 0.14);
+        cv_stroke(buf, cw, ch, br, s * 9.0, C_AMBER, 0.38, s.max(1.0));
+    }
+}
+
+fn paint_primary_bg(app: &App, buf: &mut [u32], cw: i32, ch: i32, r: R, hovered: bool, disabled: bool) {
+    let s = app.scale;
+    if disabled {
+        cv_round(buf, cw, ch, r, s * 12.0, rgb(52, 60, 82), 0.92);
+        cv_stroke(buf, cw, ch, r, s * 12.0, C_WHITE, 0.08, s.max(1.0));
+        return;
+    }
+    let top = if hovered {
+        lerp_color(C_GRAD_TOP, C_WHITE, 0.10)
+    } else {
+        C_GRAD_TOP
+    };
+    let bot = if hovered {
+        lerp_color(C_GRAD_BOT, C_WHITE, 0.10)
+    } else {
+        C_GRAD_BOT
+    };
+    cv_glow(
+        buf,
+        cw,
+        ch,
+        r,
+        s * 12.0,
+        s * 20.0,
+        if hovered {
+            rgb(64, 196, 255)
+        } else {
+            rgb(44, 150, 240)
+        },
+        if hovered { 0.55 } else { 0.34 },
+    );
+    cv_grad(buf, cw, ch, r, s * 12.0, top, bot, 1.0);
+    cv_stroke(buf, cw, ch, r, s * 12.0, C_WHITE, 0.30, s.max(1.0));
+}
+
+fn paint_ghost_bg(app: &App, buf: &mut [u32], cw: i32, ch: i32, r: R, hovered: bool, disabled: bool) {
+    let s = app.scale;
+    let (fill_a, border_a) = if disabled {
+        (0.03, 0.06)
+    } else if hovered {
+        (0.10, 0.26)
+    } else {
+        (0.055, 0.13)
+    };
+    cv_round(buf, cw, ch, r, s * 12.0, C_WHITE, fill_a);
+    cv_stroke(buf, cw, ch, r, s * 12.0, C_WHITE, border_a, s.max(1.0));
+}
+
+fn paint_modal_button_bg(
+    app: &App,
+    buf: &mut [u32],
+    cw: i32,
+    ch: i32,
+    r: R,
+    style: BtnStyle,
+    hovered: bool,
+) {
+    let s = app.scale;
+    match style {
+        BtnStyle::Primary => paint_primary_bg(app, buf, cw, ch, r, hovered, false),
+        BtnStyle::Secondary => {
+            let (fa, ba) = if hovered { (0.11, 0.28) } else { (0.06, 0.14) };
+            cv_round(buf, cw, ch, r, s * 10.0, C_WHITE, fa);
+            cv_stroke(buf, cw, ch, r, s * 10.0, C_WHITE, ba, s.max(1.0));
+        }
+        BtnStyle::Danger => {
+            let top = if hovered {
+                rgb(250, 104, 104)
+            } else {
+                rgb(240, 84, 94)
+            };
+            let bot = if hovered {
+                rgb(228, 58, 90)
+            } else {
+                rgb(208, 48, 82)
+            };
+            cv_glow(
+                buf,
+                cw,
+                ch,
+                r,
+                s * 10.0,
+                s * 18.0,
+                rgb(232, 62, 86),
+                if hovered { 0.50 } else { 0.30 },
+            );
+            cv_grad(buf, cw, ch, r, s * 10.0, top, bot, 1.0);
+            cv_stroke(buf, cw, ch, r, s * 10.0, C_WHITE, 0.25, s.max(1.0));
+        }
+        BtnStyle::DangerOutline => {
+            cv_round(
+                buf,
+                cw,
+                ch,
+                r,
+                s * 10.0,
+                C_RED,
+                if hovered { 0.22 } else { 0.11 },
+            );
+            cv_stroke(
+                buf,
+                cw,
+                ch,
+                r,
+                s * 10.0,
+                C_RED,
+                if hovered { 0.82 } else { 0.50 },
+                s.max(1.0),
+            );
+        }
+    }
+}
+
+// ---------- 文本层：所有 GDI 文本 / 图标 ----------
+
+unsafe fn paint_text(app: &App, hdc: HDC, _cw: i32, _ch: i32) {
+    let s = app.scale;
+    let layout = compute_layout(s, app.items.len());
+    let i = |v: f32| -> i32 { app.i(v) };
 
     // ---------- 头部 ----------
-    fill_rect(hdc, layout.header, C_HEADER);
-    fill_rect(hdc, R::new(0, app.i(85.0), cw, app.i(3.0)), C_ACCENT);
     if !app.logo_icon.is_null() {
-        // 46x46 逻辑尺寸，位于标题左侧，与右侧文字基线对齐
         DrawIconEx(
             hdc,
-            app.i(23.0),
-            app.i(20.0),
+            layout.logo.l,
+            layout.logo.t,
             app.logo_icon,
-            app.i(46.0),
-            app.i(46.0),
+            layout.logo.w(),
+            layout.logo.h(),
             0,
             ptr::null_mut(),
             0x0003, // DI_NORMAL
         );
     } else {
-        fill_round(hdc, layout.logo, app.i(10.0), C_ACCENT, None);
         draw_text(
             hdc,
             "R",
@@ -1303,170 +2018,161 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
     draw_text(
         hdc,
         "RallyTune",
-        R::new(app.i(82.0), app.i(15.0), app.i(320.0), app.i(34.0)).to_rect(),
-        app.fonts.title,
+        R::new(i(92.0), i(24.0), i(360.0), i(34.0)).to_rect(),
+        app.fonts.brand,
         C_WHITE,
         single_line(DT_LEFT),
     );
     draw_text(
         hdc,
         "剪辑配置调优 · 安全备份 · 一键回滚",
-        R::new(app.i(84.0), app.i(49.0), app.i(380.0), app.i(20.0)).to_rect(),
-        app.fonts.sub,
-        C_HEADER_SUB,
+        R::new(i(93.0), i(57.0), i(460.0), i(20.0)).to_rect(),
+        app.fonts.brand_sub,
+        C_TEXT2,
         single_line(DT_LEFT),
     );
+
+    let (_dot_color, chip_label) = header_status(app);
+    let chip_tw = measure_text(hdc, &chip_label, app.fonts.chip);
+    let chip_w = i(14.0) + i(8.0) + i(8.0) + chip_tw + i(16.0);
+    let chip = R::new(layout.header.r - i(PAD_X) - chip_w, i(34.0), chip_w, i(34.0));
     draw_text(
         hdc,
-        "v0.1  ·  Author: sainabob  ·  © Rallywork",
-        R::new(cw - app.i(420.0), 0, app.i(396.0), app.i(85.0)).to_rect(),
-        app.fonts.sub,
-        C_HEADER_SUB,
-        single_line(DT_RIGHT),
+        &chip_label,
+        RECT {
+            left: chip.l + i(30.0),
+            top: chip.t,
+            right: chip.r - i(8.0),
+            bottom: chip.b,
+        },
+        app.fonts.chip,
+        rgb(236, 240, 248),
+        single_line(DT_LEFT),
     );
 
     // ---------- 状态卡片 ----------
     let sc = layout.status_card;
-    fill_round(
-        hdc,
-        sc,
-        app.i(10.0),
-        C_CARD,
-        Some((C_BORDER, app.i(1.0).max(1))),
-    );
+    let disk = layout.disk_pill;
+    let lx = sc.l + i(24.0);
+    let vx = lx + i(44.0);
+    let vr = disk.l - i(24.0);
+    let row_y = |k: i32| sc.t + i(15.0) + k * i(26.0);
+    let row_h = i(22.0);
 
-    let (dot_color, dot_title) = if app.exe_info.is_none() {
-        (C_RED, "未检测到剪映安装".to_string())
-    } else if !app.jianying.is_empty() {
-        (
-            C_AMBER,
-            format!("剪映正在运行 · {} 个进程", app.jianying.len()),
-        )
-    } else {
-        (C_GREEN, "剪映未运行".to_string())
-    };
-    let dot_cy = sc.t + app.i(24.0);
-    fill_ellipse(
-        hdc,
-        sc.l + app.i(24.0),
-        dot_cy,
-        app.i(5.0).max(3),
-        dot_color,
-    );
-    draw_text(
-        hdc,
-        &dot_title,
-        RECT {
-            left: sc.l + app.i(38.0),
-            top: dot_cy - app.i(11.0),
-            right: sc.l + app.i(520.0),
-            bottom: dot_cy + app.i(11.0),
-        },
-        app.fonts.item,
-        C_TEXT,
-        single_line(DT_LEFT),
-    );
-
-    // 磁盘信息胶囊
-    let pill = layout.disk_pill;
-    fill_round(hdc, pill, app.i(12.0), C_BG, None);
-    let disk_text = match &app.disk {
-        Some(d) => format!(
-            "预渲染缓存盘 {} 剩余 {} GB / 共 {} GB",
-            d.volume, d.free_gb, d.total_gb
-        ),
-        None => "无法读取磁盘剩余空间".to_string(),
-    };
-    draw_text(
-        hdc,
-        &disk_text,
-        pill.to_rect(),
-        app.fonts.small,
-        C_TEXT2,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-
-    // 程序路径行
-    let label_font = app.fonts.small;
-    let value_font = app.fonts.val;
-    let line1 = R::new(
-        sc.l + app.i(16.0),
-        sc.t + app.i(42.0),
-        sc.w() - app.i(30.0),
-        app.i(20.0),
-    );
-    draw_text(
-        hdc,
-        "程序",
-        RECT {
-            left: line1.l,
-            top: line1.t,
-            right: line1.l + app.i(32.0),
-            bottom: line1.b,
-        },
-        label_font,
-        C_MUTED,
-        single_line(DT_LEFT),
-    );
     let (exe_text, exe_color) = match &app.exe_info {
-        Some((p, src)) => (format!("{}   ·   {}", p.display(), src), C_TEXT2),
+        Some((p, src)) => (format!("{}   ·   {}", p.display(), src), rgb(226, 232, 244)),
         None => ("未找到剪映程序，请确认已安装".to_string(), C_RED),
     };
-    draw_text(
-        hdc,
-        &exe_text,
-        RECT {
-            left: line1.l + app.i(36.0),
-            top: line1.t,
-            right: line1.r,
-            bottom: line1.b,
-        },
-        value_font,
-        exe_color,
-        single_line(DT_LEFT) | DT_END_ELLIPSIS,
-    );
+    kv_row(hdc, app.fonts.val, "程序", &exe_text, exe_color, lx, vx, vr, row_y(0), row_h);
 
-    // 配置文件行
-    let line2 = R::new(
-        sc.l + app.i(16.0),
-        sc.t + app.i(62.0),
-        sc.w() - app.i(30.0),
-        app.i(20.0),
-    );
-    draw_text(
-        hdc,
-        "配置",
-        RECT {
-            left: line2.l,
-            top: line2.t,
-            right: line2.l + app.i(32.0),
-            bottom: line2.b,
-        },
-        label_font,
-        C_MUTED,
-        single_line(DT_LEFT),
-    );
     let (cfg_text, cfg_color) = if app.config_exists {
-        (app.config_file.display().to_string(), C_TEXT2)
+        (app.config_file.display().to_string(), rgb(226, 232, 244))
     } else {
         (
             format!("{}（文件不存在）", app.config_file.display()),
             C_RED,
         )
     };
-    draw_text(
-        hdc,
-        &cfg_text,
-        RECT {
-            left: line2.l + app.i(36.0),
-            top: line2.t,
-            right: line2.r,
-            bottom: line2.b,
-        },
-        value_font,
-        cfg_color,
-        single_line(DT_LEFT) | DT_END_ELLIPSIS,
-    );
+    kv_row(hdc, app.fonts.val, "配置", &cfg_text, cfg_color, lx, vx, vr, row_y(1), row_h);
+
+    let (state_text, state_color) = if app.exe_info.is_none() {
+        ("未检测到剪映安装，请先安装剪映专业版".to_string(), C_RED)
+    } else if !app.jianying.is_empty() {
+        (
+            format!(
+                "剪映正在运行（{} 个进程），优化前需要先退出剪映",
+                app.jianying.len()
+            ),
+            C_AMBER,
+        )
+    } else {
+        ("剪映未运行，可以直接优化".to_string(), C_GREEN)
+    };
+    kv_row(hdc, app.fonts.val, "状态", &state_text, state_color, lx, vx, vr, row_y(2), row_h);
+
+    // 磁盘区块文本
+    match &app.disk {
+        Some(d) => {
+            draw_text(
+                hdc,
+                &format!("预渲染缓存盘 {} · 剩余空间", d.volume),
+                RECT {
+                    left: disk.l,
+                    top: disk.t,
+                    right: disk.r,
+                    bottom: disk.t + i(16.0),
+                },
+                app.fonts.tiny,
+                C_MUTED,
+                single_line(DT_LEFT),
+            );
+            let big = format!("{} GB", d.free_gb);
+            draw_text(
+                hdc,
+                &big,
+                RECT {
+                    left: disk.l,
+                    top: disk.t + i(14.0),
+                    right: disk.r,
+                    bottom: disk.t + i(43.0),
+                },
+                app.fonts.disk_num,
+                C_TEXT,
+                single_line(DT_LEFT),
+            );
+            let bw = measure_text(hdc, &big, app.fonts.disk_num);
+            draw_text(
+                hdc,
+                &format!(" / 共 {} GB", d.total_gb),
+                RECT {
+                    left: disk.l + bw + i(4.0),
+                    top: disk.t + i(20.0),
+                    right: disk.r,
+                    bottom: disk.t + i(43.0),
+                },
+                app.fonts.small,
+                C_TEXT2,
+                single_line(DT_LEFT),
+            );
+            let target = app
+                .items
+                .iter()
+                .find(|it| it.dynamic)
+                .map(|it| it.target.clone());
+            let cap = match target {
+                Some(t) => format!("目标阈值 {} GB · 按剩余空间动态计算", t),
+                None => "目标阈值按剩余空间动态计算".to_string(),
+            };
+            draw_text(
+                hdc,
+                &cap,
+                RECT {
+                    left: disk.l,
+                    top: disk.t + i(54.0),
+                    right: disk.r,
+                    bottom: disk.t + i(72.0),
+                },
+                app.fonts.tiny,
+                C_ACCENT_SOFT,
+                single_line(DT_LEFT) | DT_END_ELLIPSIS,
+            );
+        }
+        None => {
+            draw_text(
+                hdc,
+                "无法读取预渲染缓存盘剩余空间",
+                RECT {
+                    left: disk.l,
+                    top: disk.t + i(22.0),
+                    right: disk.r,
+                    bottom: disk.t + i(50.0),
+                },
+                app.fonts.small,
+                C_RED,
+                single_line(DT_LEFT),
+            );
+        }
+    }
 
     // ---------- 分区标题 ----------
     let sec = layout.section;
@@ -1474,9 +2180,9 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
         hdc,
         "优化项",
         RECT {
-            left: sec.l + app.i(4.0),
+            left: sec.l + i(4.0),
             top: sec.t,
-            right: sec.l + app.i(120.0),
+            right: sec.l + i(140.0),
             bottom: sec.b,
         },
         app.fonts.section,
@@ -1484,13 +2190,14 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
         single_line(DT_LEFT),
     );
     let sec_w = measure_text(hdc, "优化项", app.fonts.section);
+    let cnt = format!("已选 {} / {} 项", app.selected_count(), app.items.len());
     draw_text(
         hdc,
-        "勾选要应用的更改",
+        &cnt,
         RECT {
-            left: sec.l + app.i(4.0) + sec_w + app.i(10.0),
-            top: sec.t,
-            right: sec.r - app.i(110.0),
+            left: sec.l + i(4.0) + sec_w + i(12.0),
+            top: sec.t + i(2.0),
+            right: sec.r - i(110.0),
             bottom: sec.b,
         },
         app.fonts.small,
@@ -1499,32 +2206,29 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
     );
 
     let sa = layout.select_all;
-    let sa_hover = app.hover == Hit::SelectAll;
-    if sa_hover {
-        fill_round(hdc, sa, app.i(6.0), C_ACCENT_SOFT_BG, None);
-    }
-    let sa_label = if app.all_checked() {
-        "取消全选"
+    let sa_label = if app.all_checked() { "取消全选" } else { "全选" };
+    let sa_color = if app.hover == Hit::SelectAll && !app.busy {
+        C_ACCENT_SOFT
     } else {
-        "全选"
+        C_ACCENT
     };
     draw_text(
         hdc,
         sa_label,
         sa.to_rect(),
         app.fonts.small,
-        if sa_hover { C_ACCENT_DARK } else { C_ACCENT },
+        sa_color,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
-    // ---------- 优化项列表 ----------
+    // ---------- 优化项文本 ----------
     for (idx, r) in layout.items.iter().enumerate() {
         if idx < app.items.len() {
-            paint_item(app, hdc, *r, idx);
+            paint_item_text(app, hdc, *r, idx);
         }
     }
 
-    // ---------- 底部按钮 ----------
+    // ---------- 底部按钮文本 ----------
     let selected = app.selected_count();
     let primary_disabled = app.busy || !app.config_exists;
     let primary_label = if app.busy {
@@ -1534,240 +2238,174 @@ unsafe fn paint_all(app: &App, hdc: HDC, cw: i32, ch: i32) {
     } else {
         "应用所选优化".to_string()
     };
-    paint_button(
-        app,
-        hdc,
-        layout.primary,
-        &primary_label,
-        BtnStyle::Primary,
-        app.hover == Hit::Primary && !primary_disabled,
-        primary_disabled,
-    );
-    paint_button(
-        app,
-        hdc,
-        layout.rollback_btn,
-        "回滚配置…",
-        BtnStyle::Secondary,
-        app.hover == Hit::Rollback && !app.busy,
-        app.busy,
-    );
-    paint_button(
-        app,
-        hdc,
-        layout.backups_btn,
-        "打开备份目录",
-        BtnStyle::Secondary,
-        app.hover == Hit::OpenBackups && !app.busy,
-        app.busy,
-    );
-    paint_button(
-        app,
-        hdc,
-        layout.logs_btn,
-        "查看日志",
-        BtnStyle::Secondary,
-        app.hover == Hit::OpenLogs && !app.busy,
-        app.busy,
-    );
-
-    // ---------- 底部状态行 ----------
-    let status_color = match app.status_kind {
-        StatusKind::Info => C_TEXT2,
-        StatusKind::Ok => C_GREEN,
-        StatusKind::Warn => C_AMBER,
-        StatusKind::Err => C_RED,
+    let p_color = if primary_disabled {
+        rgb(150, 160, 182)
+    } else {
+        C_WHITE
     };
-    let sl = layout.status_line;
-    let dot_color = status_color;
-    if app.status_kind != StatusKind::Info {
-        fill_ellipse(
+    draw_text(
+        hdc,
+        &primary_label,
+        layout.primary.to_rect(),
+        app.fonts.btn,
+        p_color,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    for (rect, hit, label, enabled) in [
+        (layout.rollback_btn, Hit::Rollback, "回滚配置…", !app.busy),
+        (
+            layout.backups_btn,
+            Hit::OpenBackups,
+            "打开备份目录",
+            !app.busy,
+        ),
+        (layout.logs_btn, Hit::OpenLogs, "查看日志", !app.busy),
+    ] {
+        let hovered = app.hover == hit && enabled;
+        let col = if !enabled {
+            rgb(112, 120, 140)
+        } else if hovered {
+            C_WHITE
+        } else {
+            rgb(214, 221, 236)
+        };
+        draw_text(
             hdc,
-            sl.l + app.i(4.0),
-            sl.t + sl.h() / 2,
-            app.i(3.0).max(2),
-            dot_color,
+            label,
+            rect.to_rect(),
+            app.fonts.btn,
+            col,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
+
+    // ---------- 底部状态行 ----------
+    let sl = layout.status_line;
+    let st_color = if app.status_kind == StatusKind::Info {
+        rgb(172, 180, 198)
+    } else {
+        status_color(app.status_kind)
+    };
     draw_text(
         hdc,
         &app.status_msg,
         RECT {
-            left: sl.l + app.i(14.0),
+            left: sl.l + i(16.0),
             top: sl.t,
             right: sl.r,
             bottom: sl.b,
         },
         app.fonts.small,
-        status_color,
+        st_color,
         single_line(DT_LEFT) | DT_END_ELLIPSIS,
     );
 
-    // ---------- 模态框 ----------
-    if let Some(modal) = &app.modal {
-        paint_modal(app, hdc, modal);
-    }
 }
 
-unsafe fn paint_button(
-    app: &App,
+unsafe fn kv_row(
     hdc: HDC,
-    r: R,
+    font: HFONT,
     label: &str,
-    style: BtnStyle,
-    hovered: bool,
-    disabled: bool,
+    value: &str,
+    color: u32,
+    lx: i32,
+    vx: i32,
+    vr: i32,
+    y: i32,
+    h: i32,
 ) {
-    let (bg, border, text_color) = match style {
-        BtnStyle::Primary => (
-            if disabled {
-                C_ACCENT_DISABLED
-            } else if hovered {
-                C_ACCENT_DARK
-            } else {
-                C_ACCENT
-            },
-            None,
-            C_WHITE,
-        ),
-        BtnStyle::Secondary => {
-            if disabled {
-                (C_SOFT_BG, Some(C_BORDER), C_MUTED)
-            } else if hovered {
-                (C_SOFT_BG, Some(C_BORDER_HOVER), C_TEXT)
-            } else {
-                (C_CARD, Some(C_BTN_BORDER), C_TEXT2)
-            }
-        }
-        BtnStyle::Danger => (if hovered { C_RED_DARK } else { C_RED }, None, C_WHITE),
-        BtnStyle::DangerOutline => (
-            if hovered {
-                rgb(254, 226, 226)
-            } else {
-                C_RED_BG
-            },
-            Some(C_RED_BORDER),
-            C_RED_DARK,
-        ),
-    };
-    let bw = app.i(1.0).max(1);
-    fill_round(hdc, r, app.i(8.0), bg, border.map(|c| (c, bw)));
     draw_text(
         hdc,
         label,
-        r.to_rect(),
-        app.fonts.btn,
-        text_color,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        RECT {
+            left: lx,
+            top: y,
+            right: vx - 4,
+            bottom: y + h,
+        },
+        font,
+        C_MUTED,
+        single_line(DT_LEFT),
+    );
+    draw_text(
+        hdc,
+        value,
+        RECT {
+            left: vx,
+            top: y,
+            right: vr,
+            bottom: y + h,
+        },
+        font,
+        color,
+        single_line(DT_LEFT) | DT_END_ELLIPSIS,
     );
 }
 
-unsafe fn paint_item(app: &App, hdc: HDC, r: R, idx: usize) {
+unsafe fn paint_item_text(app: &App, hdc: HDC, r: R, idx: usize) {
     let item = &app.items[idx];
     let checked = app.checked.get(idx).copied().unwrap_or(false);
     let hovered = app.hover == Hit::Item(idx) && !app.busy;
+    let i = |v: f32| -> i32 { app.i(v) };
 
-    let (bg, border) = if checked {
-        (
-            C_ACCENT_SOFT_BG,
-            if hovered {
-                C_ACCENT
-            } else {
-                C_ACCENT_SOFT_BORDER
-            },
-        )
-    } else {
-        (C_CARD, if hovered { C_BORDER_HOVER } else { C_BORDER })
-    };
-    fill_round(hdc, r, app.i(8.0), bg, Some((border, app.i(1.0).max(1))));
-
-    // 复选框
-    let size = app.i(20.0);
-    let cb = R::new(r.l + app.i(16.0), r.t + (r.h() - size) / 2, size, size);
+    // 勾选对勾
     if checked {
-        fill_round(hdc, cb, app.i(5.0), C_ACCENT, None);
-        let pen = CreatePen(PS_SOLID, app.i(2.0).max(1), C_WHITE);
+        let size = i(20.0);
+        let cb = R::new(r.l + i(14.0), r.t + (r.h() - size) / 2, size, size);
+        let pen = CreatePen(PS_SOLID, i(2.0).max(1), C_WHITE);
         let old = SelectObject(hdc, pen);
         let cx = cb.l + cb.w() / 2;
         let cy = cb.t + cb.h() / 2;
-        MoveToEx(hdc, cx - app.i(4.5), cy, ptr::null_mut());
-        LineTo(hdc, cx - app.i(1.0), cy + app.i(3.5));
-        LineTo(hdc, cx + app.i(4.5), cy - app.i(3.5));
+        MoveToEx(hdc, cx - i(4.5), cy + i(0.2), ptr::null_mut());
+        LineTo(hdc, cx - i(1.2), cy + i(3.4));
+        LineTo(hdc, cx + i(4.6), cy - i(3.6));
         SelectObject(hdc, old);
         DeleteObject(pen);
-    } else {
-        fill_round(
-            hdc,
-            cb,
-            app.i(5.0),
-            C_CARD,
-            Some((
-                if hovered {
-                    C_ACCENT
-                } else {
-                    rgb(148, 163, 184)
-                },
-                app.i(1.5).max(1),
-            )),
-        );
     }
 
-    // 标题
-    let tx = r.l + app.i(50.0);
-    let title_rc = RECT {
-        left: tx,
-        top: r.t + app.i(5.0),
-        right: r.r - app.i(292.0),
-        bottom: r.t + app.i(25.0),
-    };
+    let tx = r.l + i(48.0);
     draw_text(
         hdc,
         &item.title,
-        title_rc,
+        RECT {
+            left: tx,
+            top: r.t + i(5.0),
+            right: r.r - i(296.0),
+            bottom: r.t + i(24.0),
+        },
         app.fonts.item,
-        C_TEXT,
+        if checked { C_WHITE } else { rgb(232, 236, 246) },
         single_line(DT_LEFT) | DT_END_ELLIPSIS,
     );
 
-    // “可选”标签
     if item.optional {
         let tw = measure_text(hdc, &item.title, app.fonts.item);
-        let br = R::new(
-            tx + tw + app.i(8.0),
-            r.t + app.i(8.0),
-            app.i(32.0),
-            app.i(16.0),
-        );
-        fill_round(
-            hdc,
-            br,
-            app.i(4.0),
-            C_AMBER_SOFT,
-            Some((C_AMBER_BORDER, app.i(1.0).max(1))),
-        );
+        let br = R::new(tx + tw + i(8.0), r.t + i(8.0), i(34.0), i(18.0));
         draw_text(
             hdc,
             "可选",
             br.to_rect(),
-            app.fonts.key,
+            app.fonts.tiny,
             C_AMBER,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
 
-    // 说明
-    let desc_rc = RECT {
-        left: tx,
-        top: r.t + app.i(25.0),
-        right: r.r - app.i(300.0),
-        bottom: r.t + app.i(41.0),
-    };
     draw_text(
         hdc,
         &item.desc,
-        desc_rc,
+        RECT {
+            left: tx,
+            top: r.t + i(24.0),
+            right: r.r - i(300.0),
+            bottom: r.t + i(42.0),
+        },
         app.fonts.desc,
-        C_TEXT2,
+        if hovered || checked {
+            rgb(186, 194, 212)
+        } else {
+            C_TEXT2
+        },
         single_line(DT_LEFT) | DT_END_ELLIPSIS,
     );
 
@@ -1776,23 +2414,23 @@ unsafe fn paint_item(app: &App, hdc: HDC, r: R, idx: usize) {
         hdc,
         &item.key,
         RECT {
-            left: r.l + app.i(360.0),
-            top: r.t + app.i(5.0),
-            right: r.r - app.i(14.0),
-            bottom: r.t + app.i(24.0),
+            left: r.l + i(330.0),
+            top: r.t + i(5.0),
+            right: r.r - i(16.0),
+            bottom: r.t + i(23.0),
         },
         app.fonts.key,
-        C_MUTED,
+        rgb(122, 132, 154),
         single_line(DT_RIGHT) | DT_END_ELLIPSIS,
     );
     paint_transition(
         app,
         hdc,
         RECT {
-            left: r.l + app.i(360.0),
-            top: r.t + app.i(23.0),
-            right: r.r - app.i(14.0),
-            bottom: r.t + app.i(42.0),
+            left: r.l + i(330.0),
+            top: r.t + i(23.0),
+            right: r.r - i(16.0),
+            bottom: r.t + i(42.0),
         },
         item,
     );
@@ -1804,14 +2442,15 @@ unsafe fn paint_transition(app: &App, hdc: HDC, rc: RECT, item: &ResolvedItem) {
     match &item.current {
         Some(cur) if item.needs_change() => {
             segs.push(("当前 ".to_string(), f.val, C_MUTED));
-            segs.push((cur.clone(), f.val_bold, C_TEXT2));
-            segs.push(("  →  ".to_string(), f.val, C_MUTED));
-            segs.push((item.target.clone(), f.val_bold, C_ACCENT));
+            segs.push((cur.clone(), f.val_bold, rgb(226, 232, 244)));
+            segs.push(("  →  ".to_string(), f.val_bold, C_ACCENT));
+            segs.push(("目标 ".to_string(), f.val, C_MUTED));
+            segs.push((item.target.clone(), f.val_bold, C_ACCENT_SOFT));
         }
         Some(cur) => {
             segs.push(("已达标".to_string(), f.val_bold, C_GREEN));
-            segs.push((" · 当前 ".to_string(), f.val, C_MUTED));
-            segs.push((cur.clone(), f.val_bold, C_TEXT2));
+            segs.push(("  ·  当前 ".to_string(), f.val, C_MUTED));
+            segs.push((cur.clone(), f.val_bold, rgb(226, 232, 244)));
         }
         None => {
             segs.push(("配置中不存在".to_string(), f.val, C_MUTED));
@@ -1873,26 +2512,26 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
 
     match modal {
         Modal::ConfirmClose { .. } => {
-            let card = make_card(500.0, 292.0);
+            let card = make_card(520.0, 300.0);
             let mut buttons = Vec::new();
-            let y0 = card.t + i(132.0);
+            let y0 = card.t + i(140.0);
             for k in 0..3 {
                 buttons.push(R::new(
-                    card.l + i(24.0),
-                    y0 + k * i(46.0),
-                    card.w() - i(48.0),
-                    i(38.0),
+                    card.l + i(28.0),
+                    y0 + k * i(48.0),
+                    card.w() - i(56.0),
+                    i(40.0),
                 ));
             }
             (card, buttons, Vec::new())
         }
         Modal::WaitingClose { .. } => {
-            let card = make_card(500.0, 212.0);
+            let card = make_card(520.0, 226.0);
             let buttons = vec![R::new(
-                card.l + i(24.0),
-                card.t + i(150.0),
-                card.w() - i(48.0),
-                i(38.0),
+                card.l + i(28.0),
+                card.t + i(162.0),
+                card.w() - i(56.0),
+                i(40.0),
             )];
             (card, buttons, Vec::new())
         }
@@ -1903,70 +2542,94 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
             } else {
                 i(n as f32 * 50.0 - 6.0)
             };
-            let card_h = i(92.0) + list_h + i(14.0) + i(36.0) + i(22.0);
-            let card = R::new((cw - i(580.0)) / 2, (chh - card_h) / 2, i(580.0), card_h);
+            let card_h = i(108.0) + list_h + i(16.0) + i(40.0) + i(24.0);
+            let card = R::new((cw - i(620.0)) / 2, (chh - card_h) / 2, i(620.0), card_h);
             let mut items = Vec::new();
             for k in 0..n {
                 items.push(R::new(
-                    card.l + i(24.0),
-                    card.t + i(92.0) + k as i32 * i(50.0),
-                    card.w() - i(48.0),
+                    card.l + i(28.0),
+                    card.t + i(108.0) + k as i32 * i(50.0),
+                    card.w() - i(56.0),
                     i(44.0),
                 ));
             }
             let buttons = vec![R::new(
-                card.r - i(24.0) - i(100.0),
-                card.b - i(22.0) - i(36.0),
-                i(100.0),
-                i(36.0),
+                card.r - i(28.0) - i(104.0),
+                card.b - i(24.0) - i(40.0),
+                i(104.0),
+                i(40.0),
             )];
             (card, buttons, items)
         }
         Modal::ConfirmRollback { .. } => {
-            let card = make_card(500.0, 250.0);
-            let y = card.b - i(22.0) - i(38.0);
+            let card = make_card(520.0, 264.0);
+            let y = card.b - i(24.0) - i(40.0);
             let buttons = vec![
                 R::new(
-                    card.r - i(24.0) - i(140.0) - i(10.0) - i(100.0),
+                    card.r - i(28.0) - i(144.0) - i(10.0) - i(104.0),
                     y,
-                    i(100.0),
-                    i(38.0),
+                    i(104.0),
+                    i(40.0),
                 ),
-                R::new(card.r - i(24.0) - i(140.0), y, i(140.0), i(38.0)),
+                R::new(card.r - i(28.0) - i(144.0), y, i(144.0), i(40.0)),
             ];
             (card, buttons, Vec::new())
         }
         Modal::Info { .. } => {
-            let card = make_card(560.0, 208.0);
+            let card = make_card(600.0, 240.0);
             let buttons = vec![R::new(
-                card.r - i(24.0) - i(100.0),
-                card.b - i(22.0) - i(36.0),
-                i(100.0),
-                i(36.0),
+                card.r - i(28.0) - i(104.0),
+                card.b - i(24.0) - i(40.0),
+                i(104.0),
+                i(40.0),
             )];
             (card, buttons, Vec::new())
         }
     }
 }
 
-unsafe fn paint_modal(app: &App, hdc: HDC, modal: &Modal) {
-    let (card, buttons, row_rects) = modal_geometry(app.scale, modal);
+fn paint_modal_canvas(app: &App, _hdc: HDC, buf: &mut [u32], cw: i32, ch: i32, modal: &Modal) {
+    let s = app.scale;
+    let (card, buttons, row_rects) = modal_geometry(s, modal);
 
-    // 卡片阴影 + 卡片
-    fill_round(
-        hdc,
-        card.offset(0, app.i(6.0)),
-        app.i(14.0),
-        rgb(203, 213, 225),
-        None,
-    );
-    fill_round(
-        hdc,
-        card,
-        app.i(12.0),
-        C_CARD,
-        Some((C_BTN_BORDER, app.i(1.0).max(1))),
-    );
+    // 遮罩
+    cv_rect(buf, cw, ch, R::new(0, 0, cw, ch), rgb(5, 7, 13), 0.64);
+
+    // 卡片 + 投影
+    cv_shadow(buf, cw, ch, card, s * 18.0, s * 44.0, 0.62);
+    cv_round(buf, cw, ch, card, s * 18.0, rgb(30, 33, 46), 0.97);
+    cv_stroke(buf, cw, ch, card, s * 18.0, C_WHITE, 0.13, s.max(1.0));
+
+    // 备份列表行
+    if let Modal::BackupPicker { backups } = modal {
+        for (idx, rect) in row_rects.iter().enumerate() {
+            if backups.get(idx).is_none() {
+                continue;
+            }
+            let hovered = app.hover == Hit::ModalItem(idx);
+            if hovered {
+                cv_round(buf, cw, ch, *rect, s * 10.0, C_GRAD_TOP, 0.18);
+                cv_stroke(buf, cw, ch, *rect, s * 10.0, C_ACCENT, 0.55, s.max(1.0));
+            } else {
+                cv_round(buf, cw, ch, *rect, s * 10.0, C_WHITE, 0.05);
+                cv_stroke(buf, cw, ch, *rect, s * 10.0, C_WHITE, 0.09, s.max(1.0));
+            }
+        }
+    }
+
+    // 按钮
+    let specs = modal_button_specs(modal);
+    for (idx, rect) in buttons.iter().enumerate() {
+        if let Some((_, style)) = specs.get(idx) {
+            let hovered = app.hover == Hit::ModalBtn(idx);
+            paint_modal_button_bg(app, buf, cw, ch, *rect, *style, hovered);
+        }
+    }
+}
+
+unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
+    let (card, buttons, row_rects) = modal_geometry(app.scale, modal);
+    let i = |v: f32| -> i32 { app.i(v) };
 
     let (title, body): (String, String) = match modal {
         Modal::ConfirmClose { .. } => (
@@ -2002,46 +2665,42 @@ unsafe fn paint_modal(app: &App, hdc: HDC, modal: &Modal) {
         hdc,
         &title,
         RECT {
-            left: card.l + app.i(24.0),
-            top: card.t + app.i(18.0),
-            right: card.r - app.i(24.0),
-            bottom: card.t + app.i(46.0),
+            left: card.l + i(28.0),
+            top: card.t + i(20.0),
+            right: card.r - i(28.0),
+            bottom: card.t + i(52.0),
         },
         app.fonts.modal_title,
         C_TEXT,
         single_line(DT_LEFT),
     );
 
-    let body_top = card.t + app.i(50.0);
-    let body_bottom = if matches!(
-        modal,
-        Modal::BackupPicker { .. } | Modal::WaitingClose { .. }
-    ) {
-        card.t + app.i(130.0)
-    } else if matches!(modal, Modal::Info { .. }) {
-        card.b - app.i(78.0)
-    } else {
-        card.b - app.i(86.0)
+    let body_top = card.t + i(58.0);
+    let body_bottom = match modal {
+        Modal::BackupPicker { .. } => card.t + i(102.0),
+        Modal::WaitingClose { .. } => card.b - i(82.0),
+        Modal::Info { .. } => card.b - i(76.0),
+        _ => card.b - i(80.0),
     };
     if matches!(modal, Modal::Info { .. }) {
         // 信息框里常有很长的路径：逐行绘制并加省略号，避免超出卡片
-        let line_h = app.i(22.0);
+        let line_h = i(23.0);
         for (idx, line) in body.split('\n').enumerate() {
             let y = body_top + idx as i32 * line_h;
-            if y + line_h > body_bottom + app.i(4.0) {
+            if y + line_h > body_bottom + i(6.0) {
                 break;
             }
             draw_text(
                 hdc,
                 line,
                 RECT {
-                    left: card.l + app.i(24.0),
+                    left: card.l + i(28.0),
                     top: y,
-                    right: card.r - app.i(24.0),
+                    right: card.r - i(28.0),
                     bottom: y + line_h,
                 },
                 app.fonts.modal_body,
-                C_TEXT2,
+                rgb(196, 203, 220),
                 single_line(DT_LEFT) | DT_END_ELLIPSIS,
             );
         }
@@ -2050,45 +2709,32 @@ unsafe fn paint_modal(app: &App, hdc: HDC, modal: &Modal) {
             hdc,
             &body,
             RECT {
-                left: card.l + app.i(24.0),
+                left: card.l + i(28.0),
                 top: body_top,
-                right: card.r - app.i(24.0),
+                right: card.r - i(28.0),
                 bottom: body_bottom,
             },
             app.fonts.modal_body,
-            C_TEXT2,
+            rgb(190, 198, 216),
             DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK,
         );
     }
 
-    // 备份列表行
+    // 备份列表行文本
     if let Modal::BackupPicker { backups } = modal {
         for (idx, rect) in row_rects.iter().enumerate() {
             let backup = match backups.get(idx) {
                 Some(b) => b,
                 None => continue,
             };
-            let hovered = app.hover == Hit::ModalItem(idx);
-            let (bg, border) = if hovered {
-                (C_ACCENT_SOFT_BG, C_ACCENT_SOFT_BORDER)
-            } else {
-                (C_SOFT_BG, C_BORDER)
-            };
-            fill_round(
-                hdc,
-                *rect,
-                app.i(8.0),
-                bg,
-                Some((border, app.i(1.0).max(1))),
-            );
             draw_text(
                 hdc,
                 &backup.file_name,
                 RECT {
-                    left: rect.l + app.i(12.0),
-                    top: rect.t + app.i(4.0),
-                    right: rect.r - app.i(12.0),
-                    bottom: rect.t + app.i(24.0),
+                    left: rect.l + i(14.0),
+                    top: rect.t + i(4.0),
+                    right: rect.r - i(14.0),
+                    bottom: rect.t + i(23.0),
                 },
                 app.fonts.item,
                 C_TEXT,
@@ -2108,10 +2754,10 @@ unsafe fn paint_modal(app: &App, hdc: HDC, modal: &Modal) {
                 hdc,
                 &meta,
                 RECT {
-                    left: rect.l + app.i(12.0),
-                    top: rect.t + app.i(22.0),
-                    right: rect.r - app.i(12.0),
-                    bottom: rect.t + app.i(42.0),
+                    left: rect.l + i(14.0),
+                    top: rect.t + i(22.0),
+                    right: rect.r - i(14.0),
+                    bottom: rect.t + i(42.0),
                 },
                 app.fonts.small,
                 C_TEXT2,
@@ -2120,18 +2766,35 @@ unsafe fn paint_modal(app: &App, hdc: HDC, modal: &Modal) {
         }
     }
 
-    // 按钮
+    // 按钮文本
     let specs = modal_button_specs(modal);
     for (idx, rect) in buttons.iter().enumerate() {
         if let Some((label, style)) = specs.get(idx) {
-            paint_button(
-                app,
+            let hovered = app.hover == Hit::ModalBtn(idx);
+            let col = match style {
+                BtnStyle::Primary | BtnStyle::Danger => C_WHITE,
+                BtnStyle::DangerOutline => {
+                    if hovered {
+                        rgb(255, 178, 178)
+                    } else {
+                        rgb(255, 146, 146)
+                    }
+                }
+                BtnStyle::Secondary => {
+                    if hovered {
+                        C_WHITE
+                    } else {
+                        rgb(214, 221, 236)
+                    }
+                }
+            };
+            draw_text(
                 hdc,
-                *rect,
                 label,
-                *style,
-                app.hover == Hit::ModalBtn(idx),
-                false,
+                rect.to_rect(),
+                app.fonts.btn,
+                col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
     }
@@ -2335,6 +2998,17 @@ pub fn run() {
         fonts.destroy();
         return;
     }
+
+    // 标题栏跟随深色主题：DWMWA_USE_IMMERSIVE_DARK_MODE = 20（旧版 Win10 为 19）
+    let dark: i32 = 1;
+    if dwm_set_attr(hwnd, 20, &dark as *const i32 as *const c_void, 4) != 0 {
+        dwm_set_attr(hwnd, 19, &dark as *const i32 as *const c_void, 4);
+    }
+    // Win11：标题栏底色与标题文字颜色，与界面背景融为一体
+    let caption: u32 = rgb(11, 12, 18);
+    let caption_text: u32 = rgb(232, 236, 246);
+    dwm_set_attr(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+    dwm_set_attr(hwnd, 36, &caption_text as *const u32 as *const c_void, 4);
 
     let mut app = Box::new(App::new(hwnd, scale, fonts, cursor, hand));
     app.refresh();
