@@ -1,0 +1,17 @@
+[package]
+name = "rallytune"
+version = "0.1.0"
+edition = "2021"
+authors = ["sainabob"]
+description = "RallyTune - 剪辑软件配置调优工具"
+publish = false
+
+[[bin]]
+name = "RallyTune"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1

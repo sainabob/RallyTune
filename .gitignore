@@ -1,0 +1,19 @@
+# 构建产物
+/target/
+/dist/
+
+# 运行时生成的数据
+/backups/
+/logs/
+
+# 二进制文件由 GitHub Actions 构建发布，不提交到仓库
+*.exe
+*.pdb
+*.zip
+*.sha256
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

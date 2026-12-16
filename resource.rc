@@ -1,0 +1,32 @@
+#pragma code_page(65001)
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "Author", "sainabob"
+            VALUE "CompanyName", "sainabob"
+            VALUE "FileDescription", "RallyTune 剪辑性能调优工具"
+            VALUE "FileVersion", "0.1"
+            VALUE "InternalName", "RallyTune"
+            VALUE "LegalCopyright", "Copyright © 2026 Rallywork. All rights reserved."
+            VALUE "OriginalFilename", "RallyTune.exe"
+            VALUE "ProductName", "RallyTune"
+            VALUE "ProductVersion", "0.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
