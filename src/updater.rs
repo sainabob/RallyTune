@@ -12,9 +12,25 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://api.github.com/repos/sainabob/RallyTune/releases/latest";
 /// 自动检查更新的最小间隔（秒）
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 12 * 3600;
-/// 发布页提供的独立安装包资源名（自动更新使用）
+/// 旧版发布页的独立安装包资源名（v0.2.1 及以前，作为回退兼容）
 pub const ASSET_EXE: &str = "RallyTune.exe";
 pub const ASSET_SHA: &str = "RallyTune.exe.sha256";
+
+/// 新版发布资产命名与 zip 保持一致：`RallyTune-v0.3.0-windows-x64.exe` / `.exe.sha256`
+fn is_versioned_exe_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("rallytune-v")
+        && lower.ends_with("-windows-x64.exe")
+        && !lower.ends_with(".sha256")
+}
+
+/// 去掉 `.sha256` 后缀后是版本化 exe 资产
+fn is_versioned_sha_asset(name: &str) -> bool {
+    match name.strip_suffix(".sha256") {
+        Some(base) => is_versioned_exe_asset(base),
+        None => false,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReleaseInfo {
@@ -98,8 +114,12 @@ pub fn select_release(json_text: &str) -> Result<CheckOutcome, String> {
         .unwrap_or("https://github.com/sainabob/RallyTune/releases")
         .to_string();
 
-    let mut exe_url = None;
-    let mut sha_url = None;
+    // 优先使用与 zip 同命名风格的版本化资产（RallyTune-vX.Y.Z-windows-x64.exe），
+    // 并优先配对同名 .sha256；旧版 Release 的 RallyTune.exe 作为回退兼容。
+    let mut versioned: Option<(String, String)> = None; // (exe_name, url)
+    let mut versioned_sha: Vec<(String, String)> = Vec::new(); // (sha_name, url)
+    let mut legacy_exe: Option<String> = None;
+    let mut legacy_sha: Option<String> = None;
     if let Some(assets) = root.get("assets").and_then(|v| v.as_arr()) {
         for asset in assets {
             let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -110,13 +130,28 @@ pub fn select_release(json_text: &str) -> Result<CheckOutcome, String> {
             if !url.starts_with("https://") {
                 continue;
             }
-            if name == ASSET_EXE {
-                exe_url = Some(url.to_string());
+            if is_versioned_exe_asset(name) {
+                versioned = Some((name.to_string(), url.to_string()));
+            } else if is_versioned_sha_asset(name) {
+                versioned_sha.push((name.to_string(), url.to_string()));
+            } else if name == ASSET_EXE {
+                legacy_exe = Some(url.to_string());
             } else if name == ASSET_SHA {
-                sha_url = Some(url.to_string());
+                legacy_sha = Some(url.to_string());
             }
         }
     }
+    let (exe_url, sha_url) = if let Some((exe_name, url)) = versioned {
+        let want_sha = format!("{}.sha256", exe_name);
+        let sha = versioned_sha
+            .iter()
+            .find(|(n, _)| *n == want_sha)
+            .map(|(_, u)| u.clone())
+            .or_else(|| legacy_sha.clone());
+        (Some(url), sha)
+    } else {
+        (legacy_exe, legacy_sha)
+    };
 
     Ok(CheckOutcome::Newer(ReleaseInfo {
         version,
@@ -660,7 +695,7 @@ pub fn download_update(
     let url = info
         .exe_url
         .clone()
-        .ok_or_else(|| "最新版本未提供自动更新安装包（RallyTune.exe）".to_string())?;
+        .ok_or_else(|| "最新版本未提供自动更新安装包（RallyTune-v*-windows-x64.exe）".to_string())?;
     fs::create_dir_all(dir).map_err(|e| format!("无法创建临时目录：{}", e))?;
     let dest = dir.join("RallyTune.exe");
     let _ = fs::remove_file(&dest);
@@ -1221,17 +1256,36 @@ mod tests {
           "body": "## 更新内容\n- 支持托盘图标\n- 自动升级\n",
           "assets": [
             {"name": "RallyTune-v9.9.9-windows-x64.zip", "browser_download_url": "https://example.com/a.zip"},
-            {"name": "RallyTune.exe", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune.exe"},
-            {"name": "RallyTune.exe.sha256", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune.exe.sha256"}
+            {"name": "RallyTune-v9.9.9-windows-x64.zip.sha256", "browser_download_url": "https://example.com/a.zip.sha256"},
+            {"name": "RallyTune-v9.9.9-windows-x64.exe", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune-v9.9.9-windows-x64.exe"},
+            {"name": "RallyTune-v9.9.9-windows-x64.exe.sha256", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune-v9.9.9-windows-x64.exe.sha256"}
           ]
         }"#####;
         match select_release(body).unwrap() {
             CheckOutcome::Newer(info) => {
                 assert_eq!(info.version, "9.9.9");
                 assert_eq!(info.tag, "v9.9.9");
-                assert_eq!(info.exe_url.as_deref(), Some("https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune.exe"));
-                assert!(info.sha_url.is_some());
+                assert_eq!(info.exe_url.as_deref(), Some("https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune-v9.9.9-windows-x64.exe"));
+                assert_eq!(info.sha_url.as_deref(), Some("https://github.com/sainabob/RallyTune/releases/download/v9.9.9/RallyTune-v9.9.9-windows-x64.exe.sha256"));
                 assert!(info.notes.contains("托盘图标"));
+            }
+            other => panic!("应检测到新版本：{:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_select_release_legacy_asset_names_still_supported() {
+        let body = r#####"{
+          "tag_name": "v9.9.8",
+          "assets": [
+            {"name": "RallyTune.exe", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.8/RallyTune.exe"},
+            {"name": "RallyTune.exe.sha256", "browser_download_url": "https://github.com/sainabob/RallyTune/releases/download/v9.9.8/RallyTune.exe.sha256"}
+          ]
+        }"#####;
+        match select_release(body).unwrap() {
+            CheckOutcome::Newer(info) => {
+                assert_eq!(info.exe_url.as_deref(), Some("https://github.com/sainabob/RallyTune/releases/download/v9.9.8/RallyTune.exe"));
+                assert_eq!(info.sha_url.as_deref(), Some("https://github.com/sainabob/RallyTune/releases/download/v9.9.8/RallyTune.exe.sha256"));
             }
             other => panic!("应检测到新版本：{:?}", other),
         }

@@ -13,7 +13,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -128,6 +128,7 @@ const WM_APP_DONE: u32 = 0x8001;
 const WM_APP_TRAY: u32 = 0x8002;
 const WM_APP_UPDATE: u32 = 0x8003;
 const WM_APP_SHOW: u32 = 0x8004;
+const WM_APP_REPORT: u32 = 0x8005;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 
@@ -350,6 +351,7 @@ extern "system" {
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
     fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
+    fn Polyline(hdc: HDC, apt: *const POINT, cpt: i32) -> i32;
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
     fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
     fn BitBlt(
@@ -502,6 +504,10 @@ const MONITOR_H: f32 = 46.0;
 const AUTO_UPDATE_TIMER_MS: u32 = 6 * 3600 * 1000;
 /// 监视采样间隔（毫秒）
 const MONITOR_INTERVAL_MS: u32 = 2000;
+/// 内存中保留的历史采样点数（2 秒一个点，约 30 分钟）
+const HISTORY_CAP: usize = 900;
+/// 卡顿现场报告采样秒数
+const REPORT_SECONDS: u32 = 30;
 
 #[derive(Clone, Copy, Default, Debug)]
 struct R {
@@ -707,6 +713,7 @@ enum Hit {
     Advice,
     Support,
     CheckUpdate,
+    History,
     ModalBtn(usize),
     ModalItem(usize),
 }
@@ -732,6 +739,12 @@ enum Modal {
     ConfirmUpdate { info: updater::ReleaseInfo },
     /// 下载 / 安装进度（不可取消）
     Updating { title: String, message: String, progress: Option<f32> },
+    /// 性能曲线与历史（数据直接读取 app.history）
+    History,
+    /// 正在采集 30 秒卡顿现场报告
+    Reporting { pct: u8 },
+    /// 卡顿现场报告已生成
+    ReportDone { summary: String, path: PathBuf },
 }
 
 #[derive(Clone)]
@@ -822,6 +835,11 @@ struct App {
     autostart: bool,
     /// 已把控制权交接给新版本、正在监管（隐藏旧窗口，不再刷新托盘与气泡）
     handoff: bool,
+    // ---- 历史曲线 / 卡顿报告 ----
+    history: monitor::History,
+    history_path: PathBuf,
+    report_progress: Arc<AtomicU32>,
+    report_result: Arc<Mutex<Option<Result<(PathBuf, String), String>>>>,
 }
 
 
@@ -1118,6 +1136,12 @@ impl App {
             };
             (w, h, bg)
         };
+        let history_path = crate::state_dir().join("monitor_history.csv");
+        monitor::compact_history(&history_path, HISTORY_CAP);
+        let history = monitor::History::from_samples(
+            monitor::load_history(&history_path, HISTORY_CAP),
+            HISTORY_CAP,
+        );
         App {
             hwnd,
             scale,
@@ -1157,6 +1181,10 @@ impl App {
             update_events: Arc::new(Mutex::new(Vec::new())),
             autostart: autostart_query(),
             handoff: false,
+            history,
+            history_path,
+            report_progress: Arc::new(AtomicU32::new(0)),
+            report_result: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1252,6 +1280,9 @@ impl App {
         if layout.update_btn.contains(x, y) {
             return Hit::CheckUpdate;
         }
+        if layout.monitor.contains(x, y) {
+            return Hit::History;
+        }
         Hit::None
     }
 
@@ -1310,6 +1341,7 @@ impl App {
             Hit::Advice => self.open_advice_modal(),
             Hit::Support => self.open_support_modal(),
             Hit::CheckUpdate => self.on_update_click(),
+            Hit::History => self.open_history_modal(),
             Hit::ModalBtn(idx) => self.on_modal_button(idx),
             Hit::ModalItem(idx) => self.on_modal_item(idx),
             Hit::None => {}
@@ -1426,14 +1458,21 @@ impl App {
                 self.modal = None;
                 self.invalidate();
             }
-            Modal::Advice { can_apply, .. } => {
-                self.modal = None;
-                if can_apply && idx == 1 {
-                    self.on_primary();
-                } else {
+            Modal::Advice { can_apply, .. } => match idx {
+                0 => {
+                    self.modal = None;
                     self.invalidate();
                 }
-            }
+                1 => self.start_lag_report(),
+                _ => {
+                    self.modal = None;
+                    if can_apply {
+                        self.on_primary();
+                    } else {
+                        self.invalidate();
+                    }
+                }
+            },
             Modal::ConfirmUpdate { info } => {
                 if idx == 1 {
                     self.modal = None;
@@ -1447,6 +1486,23 @@ impl App {
                 }
             }
             Modal::Updating { .. } => {}
+            Modal::History => {
+                if idx == 1 {
+                    self.start_lag_report();
+                } else {
+                    self.modal = None;
+                    self.invalidate();
+                }
+            }
+            Modal::Reporting { .. } => {}
+            Modal::ReportDone { path, .. } => {
+                self.modal = None;
+                if idx == 1 {
+                    self.open_path(&path);
+                } else {
+                    self.invalidate();
+                }
+            }
         }
     }
 
@@ -1466,8 +1522,11 @@ impl App {
             return;
         }
         if self.modal.is_some() {
-            // 下载/安装更新过程中不允许按 Esc 中断
-            if matches!(self.modal, Some(Modal::Updating { .. })) {
+            // 下载/安装更新、采集卡顿报告过程中不允许按 Esc 中断
+            if matches!(
+                self.modal,
+                Some(Modal::Updating { .. }) | Some(Modal::Reporting { .. })
+            ) {
                 return;
             }
             self.stop_manual_timer();
@@ -1566,6 +1625,18 @@ impl App {
         let res = self.result.lock().ok().and_then(|mut g| g.take());
         self.busy = false;
         if let Some(r) = res {
+            if r.kind == StatusKind::Ok {
+                let label = if r.msg.starts_with("优化完成") {
+                    Some("应用优化")
+                } else if r.msg.starts_with("回滚完成") {
+                    Some("回滚配置")
+                } else {
+                    None
+                };
+                if let Some(l) = label {
+                    self.history.mark(unix_now(), l);
+                }
+            }
             self.status_kind = r.kind;
             self.status_msg = r.msg;
             if r.last_log.is_some() {
@@ -1770,6 +1841,17 @@ impl App {
             self.jianying = is_jianying_running();
         }
         self.refresh_advice();
+        if self.metrics.running {
+            let sample = monitor::Sample::from_metrics(&self.metrics, unix_now());
+            self.history.push(sample);
+            monitor::append_history(&self.history_path, &sample);
+        }
+        if matches!(self.modal, Some(Modal::Reporting { .. })) {
+            let pct = self.report_progress.load(Ordering::Relaxed).min(100) as u8;
+            if let Some(Modal::Reporting { pct: cur }) = &mut self.modal {
+                *cur = pct;
+            }
+        }
         let tip = self.tray_tip_text();
         if tip != self.last_tray_tip {
             if self.tray_added {
@@ -1849,6 +1931,97 @@ impl App {
             title: "软件支持范围".to_string(),
             body,
         });
+        self.invalidate();
+    }
+
+    fn open_history_modal(&mut self) {
+        self.modal = Some(Modal::History);
+        self.invalidate();
+    }
+
+    /// 采集 30 秒内的 CPU / 内存 / GPU / 窗口响应，生成卡顿现场报告并写入 logs/
+    fn start_lag_report(&mut self) {
+        if !self.metrics.running {
+            self.modal = Some(Modal::Info {
+                title: "无法采集卡顿报告".to_string(),
+                body: wrap_units(
+                    "剪映当前未运行。请先启动剪映并复现卡顿，再点击“采集 30 秒卡顿报告”。",
+                    74,
+                )
+                .join("\n"),
+            });
+            self.invalidate();
+            return;
+        }
+        self.report_progress.store(0, Ordering::Relaxed);
+        self.modal = Some(Modal::Reporting { pct: 0 });
+        self.invalidate();
+        let progress = self.report_progress.clone();
+        let result_slot = self.report_result.clone();
+        let hwnd_val = self.hwnd as isize;
+        let pending_items = self.items.iter().filter(|it| it.needs_change()).count();
+        let disk = self.disk.clone();
+        thread::spawn(move || {
+            let mut sampler = monitor::Sampler::new();
+            let mut samples: Vec<monitor::Sample> = Vec::with_capacity(REPORT_SECONDS as usize);
+            let mut last_metrics = monitor::Metrics::default();
+            let start = Instant::now();
+            for k in 0..REPORT_SECONDS {
+                let target = Duration::from_secs((k + 1) as u64);
+                let elapsed = start.elapsed();
+                if target > elapsed {
+                    thread::sleep(target - elapsed);
+                }
+                let m = sampler.sample();
+                samples.push(monitor::Sample::from_metrics(&m, unix_now()));
+                progress.store((k + 1) * 100 / REPORT_SECONDS, Ordering::Relaxed);
+                last_metrics = m;
+            }
+            let report = monitor::build_report(&samples, &last_metrics, pending_items, disk.as_ref());
+            let dir = log_dir();
+            let _ = fs::create_dir_all(&dir);
+            let path = dir.join(format!("lag-report-{}.txt", timestamp_compact()));
+            let res = match fs::write(&path, report.as_bytes()) {
+                Ok(()) => Ok((path, monitor::report_summary(&samples, &last_metrics))),
+                Err(e) => Err(format!("写入报告失败：{}", e)),
+            };
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some(res);
+            }
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_APP_REPORT, 0, 0);
+            }
+        });
+    }
+
+    fn on_report_ready(&mut self) {
+        let res = self.report_result.lock().ok().and_then(|mut g| g.take());
+        match res {
+            Some(Ok((path, summary))) => {
+                self.status_msg = format!("已生成卡顿现场报告：{}", path.display());
+                self.status_kind = StatusKind::Ok;
+                let wrapped = summary
+                    .lines()
+                    .flat_map(|l| wrap_units(l, 74))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.modal = Some(Modal::ReportDone {
+                    summary: wrapped,
+                    path,
+                });
+            }
+            Some(Err(e)) => {
+                self.status_msg = "生成卡顿报告失败".to_string();
+                self.status_kind = StatusKind::Err;
+                self.modal = Some(Modal::Info {
+                    title: "生成卡顿报告失败".to_string(),
+                    body: wrap_units(&e, 74).join("\n"),
+                });
+            }
+            None => {
+                self.modal = None;
+            }
+        }
         self.invalidate();
     }
 
@@ -2916,6 +3089,17 @@ fn paint_canvas(app: &App, hdc: HDC, buf: &mut [u32], cw: i32, ch: i32) {
     let mb = layout.monitor;
     cv_round(buf, cw, ch, mb, s * 12.0, C_WHITE, 0.05);
     cv_stroke(buf, cw, ch, mb, s * 12.0, C_WHITE, 0.09, s.max(1.0));
+    if app.hover == Hit::History && !app.busy {
+        cv_stroke(buf, cw, ch, mb, s * 12.0, C_ACCENT, 0.40, s.max(1.0));
+    }
+    let spark = R::new(
+        layout.support_btn.l - i(8.0) - i(76.0),
+        mb.t + i(10.0),
+        i(70.0),
+        i(26.0),
+    );
+    cv_round(buf, cw, ch, spark, s * 6.0, C_WHITE, 0.05);
+    cv_stroke(buf, cw, ch, spark, s * 6.0, C_WHITE, 0.08, s.max(1.0));
     let worst = app
         .advice
         .iter()
@@ -3447,13 +3631,25 @@ unsafe fn paint_text(app: &App, hdc: HDC, _cw: i32, _ch: i32) {
     let m = &app.metrics;
     let total_items = app.items.len();
     let pending_items = app.items.iter().filter(|it| it.needs_change()).count();
+    let spark = R::new(
+        layout.support_btn.l - i(8.0) - i(76.0),
+        mb.t + i(10.0),
+        i(70.0),
+        i(26.0),
+    );
+    draw_sparkline(app, hdc, spark);
+    let gpu_part = match &m.gpu {
+        Some(g) => format!(" · GPU {:.0}% {}°C", g.util_pct, g.temp_c),
+        None => String::new(),
+    };
     let monitor_text = if !m.running {
-        "实时监视 · 剪映未运行，启动后自动分析 CPU、内存与窗口响应".to_string()
+        "剪映未运行 · 启动后自动分析 CPU、内存、GPU 与窗口响应".to_string()
     } else {
         format!(
-            "实时监视 · CPU {:.0}% · 内存 {:.1} GB · {} · 已优化 {}/{} 项",
+            "CPU {:.0}% · 内存 {:.1} GB{} · {} · 已优化 {}/{} 项",
             m.cpu_pct,
             m.mem_bytes as f64 / BYTES_PER_GB as f64,
+            gpu_part,
             if m.hung {
                 "窗口无响应"
             } else {
@@ -3469,7 +3665,7 @@ unsafe fn paint_text(app: &App, hdc: HDC, _cw: i32, _ch: i32) {
         RECT {
             left: mb.l + i(34.0),
             top: mb.t,
-            right: layout.support_btn.l - i(8.0),
+            right: spark.l - i(8.0),
             bottom: mb.b,
         },
         app.fonts.small,
@@ -3721,6 +3917,357 @@ unsafe fn paint_transition(app: &App, hdc: HDC, rc: RECT, item: &ResolvedItem) {
 
 // ======================== 绘制 / 命中：模态框 ========================
 
+/// 历史曲线弹窗中三个面板与统计区的位置
+fn history_chart_rects(scale: f32, card: R) -> (R, [R; 3]) {
+    let i = |v: f32| -> i32 { (v * scale).round() as i32 };
+    let x = card.l + i(28.0);
+    let w = card.w() - i(56.0);
+    let top = card.t + i(112.0);
+    let h = i(142.0);
+    let gap = i(12.0);
+    let p0 = R::new(x, top, w, h);
+    let p1 = R::new(x, top + h + gap, w, h);
+    let p2 = R::new(x, top + 2 * (h + gap), w, h);
+    (R::new(x, card.t + i(56.0), w, i(52.0)), [p0, p1, p2])
+}
+
+unsafe fn draw_polyline(hdc: HDC, pts: &[POINT], color: u32, width: i32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let pen = CreatePen(0, width.max(1), color);
+    let old = SelectObject(hdc, pen);
+    Polyline(hdc, pts.as_ptr(), pts.len() as i32);
+    SelectObject(hdc, old);
+    DeleteObject(pen);
+}
+
+/// 主界面监视条右侧的小型走势曲线（最近约 2 分钟：蓝=CPU，绿=内存，橙=GPU）
+unsafe fn draw_sparkline(app: &App, hdc: HDC, r: R) {
+    let mut samples: Vec<monitor::Sample> = app
+        .history
+        .samples()
+        .iter()
+        .rev()
+        .take(60)
+        .copied()
+        .collect();
+    samples.reverse();
+    if samples.len() < 2 {
+        draw_text(
+            hdc,
+            "曲线",
+            r.to_rect(),
+            app.fonts.tiny,
+            rgb(120, 132, 156),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        return;
+    }
+    let n = samples.len();
+    let x_of = |idx: usize| r.l + (r.w() as f32 * idx as f32 / (n - 1) as f32).round() as i32;
+    let mem_max = samples.iter().map(|s| s.mem_bytes).max().unwrap_or(1).max(1) as f32;
+    let y_cpu = |v: f32| r.b - ((v / 100.0).clamp(0.0, 1.0) * r.h() as f32).round() as i32;
+    let y_mem = |v: u64| r.b - ((v as f32 / mem_max).clamp(0.0, 1.0) * r.h() as f32).round() as i32;
+    let mem_pts: Vec<POINT> = samples
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| POINT {
+            x: x_of(idx),
+            y: y_mem(s.mem_bytes),
+        })
+        .collect();
+    draw_polyline(hdc, &mem_pts, rgb(84, 190, 150), 1);
+    if samples.iter().any(|s| s.gpu_util.is_some()) {
+        let gpu_pts: Vec<POINT> = samples
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| POINT {
+                x: x_of(idx),
+                y: y_cpu(s.gpu_util.unwrap_or(0.0)),
+            })
+            .collect();
+        draw_polyline(hdc, &gpu_pts, rgb(230, 172, 82), 1);
+    }
+    let cpu_pts: Vec<POINT> = samples
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| POINT {
+            x: x_of(idx),
+            y: y_cpu(s.cpu_pct),
+        })
+        .collect();
+    draw_polyline(hdc, &cpu_pts, rgb(122, 172, 255), 1);
+}
+
+/// 绘制性能历史弹窗：统计摘要 + CPU / 内存 / GPU 三张曲线图
+unsafe fn draw_history_modal(app: &App, hdc: HDC, card: R) {
+    let i = |v: f32| -> i32 { app.i(v) };
+    let stats = app.history.stats();
+    let samples: Vec<monitor::Sample> = app.history.samples().iter().copied().collect();
+    let events = app.history.event_positions();
+    let (_, panels) = history_chart_rects(app.scale, card);
+
+    let span_text = if stats.span_secs < 60 {
+        format!("最近 {} 秒", stats.span_secs.max(1))
+    } else {
+        format!("最近 {:.0} 分钟", stats.span_secs as f32 / 60.0)
+    };
+    let line1 = if stats.running_samples == 0 {
+        "暂无运行数据：启动剪映后每 2 秒记录一次，约保留最近 30 分钟。".to_string()
+    } else {
+        format!(
+            "{} · {} 个样本 · CPU 平均 {:.0}% / 峰值 {:.0}% · 内存平均 {:.1} GB / 峰值 {:.1} GB",
+            span_text,
+            stats.running_samples,
+            stats.cpu_avg,
+            stats.cpu_max,
+            stats.mem_avg_gb,
+            stats.mem_max_gb
+        )
+    };
+    draw_text(
+        hdc,
+        &line1,
+        RECT {
+            left: card.l + i(28.0),
+            top: card.t + i(56.0),
+            right: card.r - i(28.0),
+            bottom: card.t + i(78.0),
+        },
+        app.fonts.small,
+        rgb(200, 208, 224),
+        single_line(DT_LEFT) | DT_END_ELLIPSIS,
+    );
+    let line2 = match (&app.metrics.gpu, stats.gpu_max) {
+        (Some(g), Some(gmax)) => format!(
+            "GPU {} · 当前 {:.0}% / {}°C · 峰值 {:.0}% / {}°C · 点击“采集 30 秒卡顿报告”可记录卡顿现场",
+            g.name,
+            g.util_pct,
+            g.temp_c,
+            gmax,
+            stats
+                .gpu_temp_max
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ),
+        _ => "未检测到 NVIDIA GPU（NVML 不可用），仅显示 CPU 与内存曲线 · 可点击“采集 30 秒卡顿报告”".to_string(),
+    };
+    draw_text(
+        hdc,
+        &line2,
+        RECT {
+            left: card.l + i(28.0),
+            top: card.t + i(78.0),
+            right: card.r - i(28.0),
+            bottom: card.t + i(100.0),
+        },
+        app.fonts.tiny,
+        C_TEXT2,
+        single_line(DT_LEFT) | DT_END_ELLIPSIS,
+    );
+
+    let n = samples.len();
+    let max_idx = n.saturating_sub(1);
+    let x_of = |idx: usize, plot: R| -> i32 {
+        if max_idx == 0 {
+            plot.l + plot.w() / 2
+        } else {
+            plot.l + (plot.w() as f32 * idx as f32 / max_idx as f32).round() as i32
+        }
+    };
+    let mem_ceil = (stats.mem_max_gb * 1.15).max(1.0);
+    let panel_labels = [
+        format!(
+            "CPU 占用率（进程组合计）  当前 {:.0}% · 峰值 {:.0}%",
+            app.metrics.cpu_pct, stats.cpu_max
+        ),
+        format!(
+            "内存占用（进程组合计）  当前 {:.1} GB · 峰值 {:.1} GB",
+            app.metrics.mem_bytes as f64 / BYTES_PER_GB as f64,
+            stats.mem_max_gb
+        ),
+        match (&app.metrics.gpu, stats.gpu_max) {
+            (Some(g), Some(gmax)) => format!(
+                "GPU 占用率（橙）/ 温度（红）  当前 {:.0}% / {}°C · 峰值 {:.0}%",
+                g.util_pct, g.temp_c, gmax
+            ),
+            _ => "GPU 占用率 / 温度  未检测到 NVIDIA 显卡".to_string(),
+        },
+    ];
+
+    for (pi, pr) in panels.iter().enumerate() {
+        draw_text(
+            hdc,
+            &panel_labels[pi],
+            RECT {
+                left: pr.l + i(12.0),
+                top: pr.t + i(5.0),
+                right: pr.r - i(12.0),
+                bottom: pr.t + i(25.0),
+            },
+            app.fonts.tiny,
+            rgb(176, 186, 206),
+            single_line(DT_LEFT) | DT_END_ELLIPSIS,
+        );
+        let plot = R::new(pr.l + i(38.0), pr.t + i(28.0), pr.w() - i(50.0), pr.h() - i(42.0));
+        // 网格线
+        let grid_pen = CreatePen(0, 1, rgb(64, 70, 90));
+        let old_pen = SelectObject(hdc, grid_pen);
+        for k in 0..=2 {
+            let gy = plot.t + (plot.h() as f32 * k as f32 / 2.0).round() as i32;
+            MoveToEx(hdc, plot.l, gy, ptr::null_mut());
+            LineTo(hdc, plot.r, gy);
+        }
+        SelectObject(hdc, old_pen);
+        DeleteObject(grid_pen);
+        let max_val = match pi {
+            0 => 100.0,
+            1 => mem_ceil,
+            _ => 100.0,
+        };
+        for (k, val) in [(0usize, max_val), (1, max_val / 2.0), (2, 0.0)] {
+            let gy = plot.t + (plot.h() as f32 * k as f32 / 2.0).round() as i32;
+            let lab = if pi == 1 {
+                format!("{:.1}", val)
+            } else {
+                format!("{:.0}", val)
+            };
+            draw_text(
+                hdc,
+                &lab,
+                RECT {
+                    left: pr.l + i(2.0),
+                    top: gy - i(8.0),
+                    right: plot.l - i(4.0),
+                    bottom: gy + i(8.0),
+                },
+                app.fonts.tiny,
+                rgb(130, 140, 160),
+                single_line(DT_RIGHT),
+            );
+        }
+        if stats.running_samples > 0 {
+            let left_label = if stats.span_secs < 60 {
+                format!("-{} 秒", stats.span_secs.max(1))
+            } else {
+                format!("-{:.0} 分钟", stats.span_secs as f32 / 60.0)
+            };
+            draw_text(
+                hdc,
+                &left_label,
+                RECT {
+                    left: plot.l,
+                    top: plot.b + i(2.0),
+                    right: plot.l + i(90.0),
+                    bottom: plot.b + i(16.0),
+                },
+                app.fonts.tiny,
+                rgb(120, 130, 150),
+                single_line(DT_LEFT),
+            );
+            draw_text(
+                hdc,
+                "现在",
+                RECT {
+                    left: plot.r - i(60.0),
+                    top: plot.b + i(2.0),
+                    right: plot.r,
+                    bottom: plot.b + i(16.0),
+                },
+                app.fonts.tiny,
+                rgb(120, 130, 150),
+                single_line(DT_RIGHT),
+            );
+        }
+        if n < 2 {
+            draw_text(
+                hdc,
+                "等待更多采样…",
+                plot.to_rect(),
+                app.fonts.tiny,
+                rgb(130, 140, 160),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            continue;
+        }
+        // 优化 / 回滚事件竖线
+        let ev_pen = CreatePen(0, 1, rgb(110, 150, 210));
+        let ev_old = SelectObject(hdc, ev_pen);
+        for (pos, _label) in &events {
+            let ex = x_of(*pos, plot);
+            MoveToEx(hdc, ex, plot.t, ptr::null_mut());
+            LineTo(hdc, ex, plot.b);
+        }
+        SelectObject(hdc, ev_old);
+        DeleteObject(ev_pen);
+
+        let y_of = |v: f32, maxv: f32, plot: R| -> i32 {
+            let ratio = if maxv > 0.0 {
+                (v / maxv).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            plot.b - (plot.h() as f32 * ratio).round() as i32
+        };
+        match pi {
+            0 => {
+                let pts: Vec<POINT> = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| POINT {
+                        x: x_of(idx, plot),
+                        y: y_of(s.cpu_pct, 100.0, plot),
+                    })
+                    .collect();
+                draw_polyline(hdc, &pts, rgb(122, 172, 255), 2);
+            }
+            1 => {
+                let pts: Vec<POINT> = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| POINT {
+                        x: x_of(idx, plot),
+                        y: y_of(s.mem_bytes as f32 / BYTES_PER_GB as f32, mem_ceil, plot),
+                    })
+                    .collect();
+                draw_polyline(hdc, &pts, rgb(92, 214, 160), 2);
+            }
+            _ => {
+                if samples.iter().any(|s| s.gpu_util.is_some()) {
+                    let mut util_pts = Vec::new();
+                    let mut temp_pts = Vec::new();
+                    for (idx, s) in samples.iter().enumerate() {
+                        if let Some(u) = s.gpu_util {
+                            util_pts.push(POINT {
+                                x: x_of(idx, plot),
+                                y: y_of(u, 100.0, plot),
+                            });
+                        }
+                        if let Some(t) = s.gpu_temp {
+                            temp_pts.push(POINT {
+                                x: x_of(idx, plot),
+                                y: y_of(t as f32, 100.0, plot),
+                            });
+                        }
+                    }
+                    draw_polyline(hdc, &util_pts, rgb(250, 190, 90), 2);
+                    draw_polyline(hdc, &temp_pts, rgb(255, 130, 130), 1);
+                } else {
+                    draw_text(
+                        hdc,
+                        "未检测到 NVIDIA GPU（NVML 不可用）",
+                        plot.to_rect(),
+                        app.fonts.tiny,
+                        rgb(130, 140, 160),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn modal_button_specs(modal: &Modal) -> Vec<(&'static str, BtnStyle)> {
     match modal {
         Modal::ConfirmClose { .. } => vec![
@@ -3742,17 +4289,29 @@ fn modal_button_specs(modal: &Modal) -> Vec<(&'static str, BtnStyle)> {
             if *can_apply {
                 vec![
                     ("关闭", BtnStyle::Secondary),
+                    ("采集 30 秒卡顿报告", BtnStyle::Secondary),
                     ("一键优化", BtnStyle::Primary),
                 ]
             } else {
-                vec![("关闭", BtnStyle::Secondary)]
+                vec![
+                    ("关闭", BtnStyle::Secondary),
+                    ("采集 30 秒卡顿报告", BtnStyle::Secondary),
+                ]
             }
         }
         Modal::ConfirmUpdate { .. } => vec![
             ("稍后", BtnStyle::Secondary),
             ("下载并安装", BtnStyle::Primary),
         ],
-        Modal::Updating { .. } => Vec::new(),
+        Modal::Updating { .. } | Modal::Reporting { .. } => Vec::new(),
+        Modal::History => vec![
+            ("关闭", BtnStyle::Secondary),
+            ("采集 30 秒卡顿报告", BtnStyle::Secondary),
+        ],
+        Modal::ReportDone { .. } => vec![
+            ("关闭", BtnStyle::Secondary),
+            ("打开报告", BtnStyle::Primary),
+        ],
     }
 }
 
@@ -3847,20 +4406,21 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
             let card_h = 88.0 + body_h + 16.0 + 40.0 + 24.0;
             let card = make_card(660.0, card_h);
             let y = card.b - i(24.0) - i(40.0);
-            let buttons = if *can_apply {
-                vec![
-                    R::new(
-                        card.r - i(28.0) - i(128.0) - i(10.0) - i(104.0),
-                        y,
-                        i(104.0),
-                        i(40.0),
-                    ),
-                    R::new(card.r - i(28.0) - i(128.0), y, i(128.0), i(40.0)),
-                ]
-            } else {
-                vec![R::new(card.r - i(28.0) - i(104.0), y, i(104.0), i(40.0))]
-            };
-            (card, buttons, Vec::new())
+            // 右对齐排列：关闭、采集报告、[一键优化]
+            let mut rev: Vec<R> = Vec::new();
+            let mut xr = card.r - i(28.0);
+            if *can_apply {
+                xr -= i(128.0);
+                rev.push(R::new(xr, y, i(128.0), i(40.0)));
+                xr -= i(10.0);
+            }
+            xr -= i(172.0);
+            rev.push(R::new(xr, y, i(172.0), i(40.0)));
+            xr -= i(10.0);
+            xr -= i(104.0);
+            rev.push(R::new(xr, y, i(104.0), i(40.0)));
+            rev.reverse();
+            (card, rev, Vec::new())
         }
         Modal::ConfirmUpdate { info } => {
             let lines = confirm_update_lines(info).len() as f32;
@@ -3878,9 +4438,39 @@ fn modal_geometry(scale: f32, modal: &Modal) -> (R, Vec<R>, Vec<R>) {
             ];
             (card, buttons, Vec::new())
         }
-        Modal::Updating { .. } => {
+        Modal::Updating { .. } | Modal::Reporting { .. } => {
             let card = make_card(540.0, 186.0);
             (card, Vec::new(), Vec::new())
+        }
+        Modal::History => {
+            let card = make_card(720.0, 676.0);
+            let y = card.b - i(24.0) - i(40.0);
+            let buttons = vec![
+                R::new(
+                    card.r - i(28.0) - i(172.0) - i(10.0) - i(104.0),
+                    y,
+                    i(104.0),
+                    i(40.0),
+                ),
+                R::new(card.r - i(28.0) - i(172.0), y, i(172.0), i(40.0)),
+            ];
+            (card, buttons, Vec::new())
+        }
+        Modal::ReportDone { summary, .. } => {
+            let lines = summary.split('\n').count() as f32;
+            let card_h = (160.0 + lines * 23.0).clamp(250.0, 560.0);
+            let card = make_card(600.0, card_h);
+            let y = card.b - i(24.0) - i(40.0);
+            let buttons = vec![
+                R::new(
+                    card.r - i(28.0) - i(116.0) - i(10.0) - i(104.0),
+                    y,
+                    i(104.0),
+                    i(40.0),
+                ),
+                R::new(card.r - i(28.0) - i(116.0), y, i(116.0), i(40.0)),
+            ];
+            (card, buttons, Vec::new())
         }
     }
 }
@@ -3924,8 +4514,22 @@ fn paint_modal_canvas(app: &App, _hdc: HDC, buf: &mut [u32], cw: i32, ch: i32, m
         }
     }
 
-    // 更新下载进度条
-    if let Modal::Updating { progress, .. } = modal {
+    // 性能曲线面板背景
+    if let Modal::History = modal {
+        let (_, panels) = history_chart_rects(s, card);
+        for pr in &panels {
+            cv_round(buf, cw, ch, *pr, s * 10.0, C_WHITE, 0.04);
+            cv_stroke(buf, cw, ch, *pr, s * 10.0, C_WHITE, 0.08, s.max(1.0));
+        }
+    }
+
+    // 更新下载 / 卡顿报告采集进度条
+    let progress_val: Option<Option<f32>> = match modal {
+        Modal::Updating { progress, .. } => Some(*progress),
+        Modal::Reporting { pct } => Some(Some(*pct as f32 / 100.0)),
+        _ => None,
+    };
+    if let Some(progress) = progress_val {
         let bar = R::new(
             card.l + i(28.0),
             card.t + i(132.0),
@@ -3990,6 +4594,14 @@ unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
         Modal::Updating {
             title, message: body, ..
         } => (title.clone(), body.clone()),
+        Modal::History => ("性能曲线与历史".to_string(), String::new()),
+        Modal::Reporting { .. } => (
+            "正在采集卡顿现场报告".to_string(),
+            "正在记录 30 秒内的 CPU、内存、GPU 与窗口响应…".to_string(),
+        ),
+        Modal::ReportDone { summary, .. } => {
+            ("卡顿现场报告已生成".to_string(), summary.clone())
+        }
     };
 
     draw_text(
@@ -4010,14 +4622,15 @@ unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
     let body_bottom = match modal {
         Modal::BackupPicker { .. } => card.t + i(102.0),
         Modal::WaitingClose { .. } => card.b - i(82.0),
-        Modal::Info { .. } => card.b - i(76.0),
+        Modal::Info { .. } | Modal::ReportDone { .. } => card.b - i(76.0),
         Modal::Advice { .. } => card.b - i(84.0),
         Modal::ConfirmUpdate { .. } => card.b - i(84.0),
-        Modal::Updating { .. } => card.b - i(30.0),
+        Modal::Updating { .. } | Modal::Reporting { .. } => card.b - i(30.0),
+        Modal::History => card.t + i(104.0),
         _ => card.b - i(80.0),
     };
     match modal {
-        Modal::Info { .. } => {
+        Modal::Info { .. } | Modal::ReportDone { .. } => {
             // 信息框里常有很长的路径：逐行绘制并加省略号，避免超出卡片
             let line_h = i(23.0);
             for (idx, line) in body.split('\n').enumerate() {
@@ -4096,6 +4709,37 @@ unsafe fn paint_modal_text(app: &App, hdc: HDC, modal: &Modal) {
                     single_line(DT_LEFT) | DT_END_ELLIPSIS,
                 );
             }
+        }
+        Modal::History => {
+            draw_history_modal(app, hdc, card);
+        }
+        Modal::Reporting { pct } => {
+            draw_text(
+                hdc,
+                &body,
+                RECT {
+                    left: card.l + i(28.0),
+                    top: body_top,
+                    right: card.r - i(28.0),
+                    bottom: body_top + i(26.0),
+                },
+                app.fonts.modal_body,
+                rgb(196, 203, 220),
+                single_line(DT_LEFT) | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                hdc,
+                &format!("{}%", (*pct).min(100)),
+                RECT {
+                    left: card.l,
+                    top: card.t + i(98.0),
+                    right: card.r - i(28.0),
+                    bottom: card.t + i(118.0),
+                },
+                app.fonts.tiny,
+                C_ACCENT_SOFT,
+                single_line(DT_RIGHT),
+            );
         }
         Modal::Updating { progress, .. } => {
             draw_text(
@@ -4294,6 +4938,10 @@ unsafe extern "system" fn wndproc(h_wnd: HWND, msg: u32, w_param: usize, l_param
         }
         WM_APP_UPDATE => {
             app.on_update_events();
+            0
+        }
+        WM_APP_REPORT => {
+            app.on_report_ready();
             0
         }
         WM_KEYDOWN => {

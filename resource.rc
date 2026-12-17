@@ -5,8 +5,8 @@
 101 ICON "assets/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,2,1,0
-PRODUCTVERSION 0,2,1,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
             VALUE "Author", "sainabob"
             VALUE "CompanyName", "sainabob"
             VALUE "FileDescription", "RallyTune 剪辑性能调优工具"
-            VALUE "FileVersion", "0.2.1"
+            VALUE "FileVersion", "0.3.0"
             VALUE "InternalName", "RallyTune"
             VALUE "LegalCopyright", "Copyright © 2026 Rallywork. All rights reserved."
             VALUE "OriginalFilename", "RallyTune.exe"
             VALUE "ProductName", "RallyTune"
-            VALUE "ProductVersion", "0.2.1"
+            VALUE "ProductVersion", "0.3.0"
         END
     END
     BLOCK "VarFileInfo"

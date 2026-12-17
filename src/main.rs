@@ -16,6 +16,7 @@
 //! 9. 后台监视剪映 CPU / 内存 / 窗口响应，卡顿风险时给出优化建议
 //! 10. 自动升级（GitHub Releases + WinHTTP + SHA-256 校验）
 //! 11. 更新启动自检与健康回退（新版本未通过自检时自动恢复上一版本）
+//! 12. 按进程组汇总监视 CPU / 内存，采集 GPU（NVML）、远程控制软件与虚拟显示器，生成历史曲线与 30 秒卡顿现场报告
 
 mod gui;
 mod json;
@@ -880,6 +881,36 @@ pub fn is_jianying_running() -> Vec<ProcInfo> {
         CloseHandle(snap);
     }
     running
+}
+
+/// 返回当前所有进程的映像名（用于识别远程控制软件等）
+pub fn list_process_names() -> Vec<String> {
+    let mut names = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == -1isize || snap == 0 {
+            return names;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                if end > 0 {
+                    names.push(String::from_utf16_lossy(&entry.sz_exe_file[..end]));
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    names
 }
 
 pub fn kill_jianying() -> bool {
